@@ -38,9 +38,14 @@ steps:
 
 Resume works out a start time for each channel from the archive itself, not
 from the date of the last run: it takes the newest message stored from that
-channel's history and subtracts `-lookback` (one week by default). With
-`-threads`, each stored thread starts the same way, from its newest stored
-reply. Messages at the start time itself are not fetched again.
+channel's history and subtracts `-lookback` (one week by default). Messages
+at the start time itself are excluded.
+
+With `-threads`, resume also fetches threads discovered in channel history
+and selects archived parents whose recorded latest reply falls within
+`-lookback` of the current time. The selected archived threads start at that
+cutoff. A reply to an older parent can be missed if the parent lies outside
+the channel history window and its saved metadata shows no recent activity.
 
 The start only moves forward when a channel gets new messages. A channel whose
 last message was on 15 October 2016 is fetched from 8 October 2016 on every
@@ -96,8 +101,7 @@ that checkpoint. To preview the remaining work, use `slackdump tools dedupe`.
 
 ### Skipping complete threads.
 
-When `-threads` is enabled, resume normally re-fetches every known thread in
-the lookback window. Use `-skip-complete-threads` to skip a thread when the
+Use `-skip-complete-threads` to skip a selected thread when the
 database already contains the parent message plus the number of replies
 reported by Slack:
 

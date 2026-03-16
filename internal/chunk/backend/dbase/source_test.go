@@ -994,6 +994,31 @@ func TestSource_Latest(t *testing.T) {
 	}
 }
 
+func TestSource_ActiveThreadParents(t *testing.T) {
+	src, err := OpenRW(t.Context(), filepath.Join(t.TempDir(), DefaultDBFile))
+	require.NoError(t, err)
+	t.Cleanup(func() { src.Close() })
+	_, err = src.conn.ExecContext(t.Context(), `
+		INSERT INTO SESSION (ID, MODE) VALUES (1, 'archive');
+		INSERT INTO CHUNK (ID, UNIX_TS, SESSION_ID, TYPE_ID) VALUES
+			(1, 0, 1, ?), (2, 0, 1, ?), (3, 0, 1, ?);
+		INSERT INTO MESSAGE
+			(ID, CHUNK_ID, CHANNEL_ID, TS, THREAD_TS, LATEST_REPLY, IS_PARENT, IDX, DATA)
+		VALUES
+			(1, 1, 'C1', '1700000000.000001', '1700000000.000001', '1700000100.000001', 1, 0, '{}'),
+			(1, 2, 'C1', '1700000000.000001', '1700000000.000001', '1700000100.000002', 1, 0, '{}'),
+			(2, 1, 'C1', '1700000000.000002', '1700000000.000002', '1700000100.000000', 1, 1, '{}'),
+			(3, 3, 'F1', '1700000000.000003', '1700000000.000003', '1700000100.000002', 1, 0, '{}');
+	`, chunk.CMessages, chunk.CThreadMessages, chunk.CCanvasMessages)
+	require.NoError(t, err)
+
+	got, err := src.ActiveThreadParents(t.Context(), time.Unix(1700000100, 1000))
+	require.NoError(t, err)
+	assert.Equal(t, map[structures.SlackLink]struct{}{
+		{Channel: "C1", ThreadTS: "1700000000.000001"}: {},
+	}, got)
+}
+
 func TestSource_ToChunk(t *testing.T) {
 	type fields struct {
 		// conn     *sqlx.DB

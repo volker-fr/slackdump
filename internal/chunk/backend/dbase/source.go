@@ -419,6 +419,34 @@ func (s *Source) Latest(ctx context.Context) (map[structures.SlackLink]time.Time
 	return m, nil
 }
 
+// ActiveThreadParents returns ordinary thread parents whose saved Slack metadata
+// reports a reply at or after cutoff.
+func (s *Source) ActiveThreadParents(ctx context.Context, cutoff time.Time) (map[structures.SlackLink]struct{}, error) {
+	const stmt = `
+		SELECT DISTINCT M.CHANNEL_ID, M.THREAD_TS
+		FROM MESSAGE M
+		JOIN CHUNK C ON C.ID = M.CHUNK_ID
+		WHERE M.IS_PARENT = 1 AND M.LATEST_REPLY != ''
+		  AND CAST(M.LATEST_REPLY AS REAL) >= ? AND C.TYPE_ID IN (?, ?)
+	`
+	cutoffSeconds := float64(cutoff.UnixMicro()) / 1e6
+	rows, err := s.conn.QueryContext(ctx, stmt, cutoffSeconds, chunk.CMessages, chunk.CThreadMessages)
+	if err != nil {
+		return nil, fmt.Errorf("query active thread parents: %w", err)
+	}
+	defer rows.Close()
+
+	links := make(map[structures.SlackLink]struct{})
+	for rows.Next() {
+		var link structures.SlackLink
+		if err := rows.Scan(&link.Channel, &link.ThreadTS); err != nil {
+			return nil, err
+		}
+		links[link] = struct{}{}
+	}
+	return links, rows.Err()
+}
+
 func (src *Source) ToChunk(ctx context.Context, e chunk.Encoder, sessID int64) error {
 	if sessID < 1 {
 		return ErrInvalidSessionID

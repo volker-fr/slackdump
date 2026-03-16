@@ -327,9 +327,30 @@ func latest(ctx context.Context, src source.Resumer, includeThreads bool, skipCo
 		strlatest(latest)
 	}
 
+	threadStart := time.Now().UTC().Add(lookBack)
+	var activeThreads map[structures.SlackLink]struct{}
+	activeSource, useActiveThreads := src.(interface {
+		ActiveThreadParents(context.Context, time.Time) (map[structures.SlackLink]struct{}, error)
+	})
+	useActiveThreads = useActiveThreads && includeThreads
+	if useActiveThreads {
+		cutoff := threadStart
+		if threadCutoff != nil && threadCutoff.After(cutoff) {
+			cutoff = *threadCutoff
+		}
+		var queryErr error
+		activeThreads, queryErr = activeSource.ActiveThreadParents(ctx, cutoff)
+		if queryErr != nil {
+			cfg.Log.WarnContext(ctx, "failed to query active threads", "error", queryErr)
+		}
+	}
+
 	ei := make([]structures.EntityItem, 0, len(latest))
 	for sl, ts := range latest {
-		if sl.IsThread() && !includeThreads {
+		if sl.IsThread() && (!includeThreads || useActiveThreads) {
+			if _, active := activeThreads[sl]; activeThreads != nil && !active {
+				result.skippedStale++
+			}
 			continue
 		}
 		if sl.IsThread() && threadCutoff != nil && ts.Before(*threadCutoff) {
@@ -348,6 +369,11 @@ func latest(ctx context.Context, src source.Resumer, includeThreads bool, skipCo
 		}
 		ei = append(ei, item)
 		debugprint(fmt.Sprintf("%s: %d->%d", item.Id, ts.UTC().UnixMicro(), item.Oldest.UnixMicro()))
+	}
+	for sl := range activeThreads {
+		ei = append(ei, structures.EntityItem{
+			Id: sl.String(), Oldest: threadStart, Latest: time.Time(cfg.Latest), Include: true,
+		})
 	}
 	el := structures.NewEntityListFromItems(ei...)
 	el.Overlay(other)

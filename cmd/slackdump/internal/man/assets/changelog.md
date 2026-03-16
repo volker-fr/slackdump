@@ -1,5 +1,10 @@
 # What's New?
 
+## Unreleased
+
+- With `resume -threads`, archived parents qualify for direct retrieval when
+  their saved metadata reports a reply within the lookback window.
+
 ## v4.6.1
 
 ### New Features
