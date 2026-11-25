@@ -242,6 +242,10 @@ func Test_searchThreadWindow_addThreads(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			list, err := structures.NewEntityList([]string{"CKNOWN"})
 			require.NoError(t, err)
+			var logs bytes.Buffer
+			prevLog := cfg.Log
+			t.Cleanup(func() { cfg.Log = prevLog })
+			cfg.Log = slog.New(slog.NewTextHandler(&logs, nil))
 			const left, right, padded, parentOnly = "1700000003.000001", "1700000004.000001", "1700000005.000001", "1700000006.000001"
 			beforeSplit := structures.FormatSlackTS(mid.Add(-time.Microsecond))
 			var queries []string
@@ -284,6 +288,15 @@ func Test_searchThreadWindow_addThreads(t *testing.T) {
 			}
 			require.NoError(t, err)
 			require.Len(t, list.Index(), 4)
+			var completedWindows []string
+			for _, line := range strings.Split(logs.String(), "\n") {
+				if strings.Contains(line, `msg="thread search window complete"`) {
+					completedWindows = append(completedWindows, line)
+				}
+			}
+			require.Len(t, completedWindows, 2)
+			assert.Contains(t, strings.Fields(completedWindows[0]), "new_roots=2")
+			assert.Contains(t, strings.Fields(completedWindows[1]), "new_roots=1")
 			for _, ts := range []string{old, left, right} {
 				root, ok := list.Get("CKNOWN:" + ts)
 				require.True(t, ok, "root %s", ts)

@@ -337,7 +337,7 @@ func (w searchThreadWindow) addThreads(ctx context.Context, s *stream.Stream, li
 		}
 		skippedMalformed += malformed
 		cfg.Log.InfoContext(ctx, "thread search window complete", "from", from, "to", to,
-			"pages", pages, "total", total, "raw_matches", rawMatches)
+			"pages", pages, "total", total, "raw_matches", rawMatches, "new_roots", len(pending))
 		return nil
 	}
 	if err := search(w.from, w.to); err != nil {
