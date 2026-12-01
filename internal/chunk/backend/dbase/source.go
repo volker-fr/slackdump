@@ -483,6 +483,54 @@ FROM HISTORY H`
 	return history, rows.Err()
 }
 
+// ResumeThreadMessage returns the newest archived ordinary thread message
+// for these timestamp IDs in microseconds, or nil when no usable copy exists.
+// A newer unfinished copy invalidates the baseline. A parent also requires a
+// real reply in the same thread, finished session, and THREAD_ONLY class,
+// since older runs could record a fallback parent for a missing thread.
+func (s *Source) ResumeThreadMessage(ctx context.Context, channelID string, parentID, messageID int64) (*slack.Message, error) {
+	const stmt = `
+SELECT M.DATA, S.FINISHED, M.ID <> M.PARENT_ID OR EXISTS (
+    SELECT 1
+    FROM MESSAGE R INDEXED BY MESSAGE_I2
+    JOIN CHUNK RC ON RC.ID = R.CHUNK_ID
+    WHERE R.CHANNEL_ID = M.CHANNEL_ID
+      AND R.PARENT_ID = M.PARENT_ID
+      AND R.ID > R.PARENT_ID
+      AND RC.CHANNEL_ID = C.CHANNEL_ID
+      AND RC.SESSION_ID = C.SESSION_ID
+      AND RC.TYPE_ID = C.TYPE_ID
+      AND COALESCE(RC.THREAD_ONLY, FALSE) = COALESCE(C.THREAD_ONLY, FALSE)
+)
+FROM MESSAGE M INDEXED BY MESSAGE_DEDUPE_IDX
+JOIN CHUNK C ON C.ID = M.CHUNK_ID
+JOIN SESSION S ON S.ID = C.SESSION_ID
+WHERE M.CHANNEL_ID = ? AND M.ID = ? AND M.PARENT_ID = ?
+  AND C.CHANNEL_ID = M.CHANNEL_ID AND C.TYPE_ID = ?
+ORDER BY M.CHUNK_ID DESC
+LIMIT 1`
+	var row repository.DBMessage
+	var finished, hasReply bool
+	err := s.conn.QueryRowContext(ctx, stmt, channelID, messageID, parentID, chunk.CThreadMessages).Scan(&row.Data, &finished, &hasReply)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if !finished || !hasReply {
+		return nil, nil
+	}
+	msg, err := row.Val()
+	if err != nil {
+		return nil, err
+	}
+	if messageID == parentID && msg.Type == "" {
+		return nil, nil
+	}
+	return &msg, nil
+}
+
 func (src *Source) ToChunk(ctx context.Context, e chunk.Encoder, sessID int64) error {
 	if sessID < 1 {
 		return ErrInvalidSessionID

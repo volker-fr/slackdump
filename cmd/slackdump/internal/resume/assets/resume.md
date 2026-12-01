@@ -54,15 +54,33 @@ error.
 
 ### Discovering thread activity with Slack search.
 
-```plaintext
-slackdump resume --search-thread <archive>
-slackdump resume --search-thread -lookback p28d <archive>
-```
+Both search modes use Slack's `is:thread` search in archived and explicitly
+included channels, taking precedence over `-threads` within that scope.
 
-`--search-thread` replaces ordinary thread polling for archived and explicitly
-included channels with discovery through Slack's `is:thread` search. It takes
-precedence over `-threads`. The UTC start is inclusive. Set it with `-time-from`
-or let Slackdump use the earliest channel resume start in the search scope.
+- `--search-thread` fetches every thread discovered by search. Use it when
+  you want to refresh all discovered threads or backfill their files with
+  `-files=true`.
+- `--search-thread-changed-only` reduces repeat fetches during overlapping
+  runs by skipping threads whose hits all match the archive. The flag enables
+  search by itself and applies when both flags are set.
+
+Changed-only mode compares each hit with the newest ordinary thread copy of
+the same message in the same channel and thread. It uses the Slack SDK's
+decoded text, blocks and attachments. Text must match exactly. Blocks and
+attachments must match in structure and order. Absent and empty lists match
+at the top level of blocks and attachments. A difference, a missing copy, or a
+newest copy from an unfinished session triggers a fetch. A usable parent is a
+non-placeholder copy with a real reply in the same ordinary thread and finished
+session. Both records must come from the same kind of thread retrieval, either
+direct or discovered through channel history. Fields omitted by Slack search
+can cause another fetch when the archive has content for them.
+
+In either mode, Slackdump fetches each selected thread once, from its parent
+through the exclusive end, and writes the parent and replies from Slack's
+thread API to the archive.
+
+The UTC start is inclusive. Set it with `-time-from` or let Slackdump use the
+earliest channel resume start in the search scope.
 For an archived channel, the resume start is the timestamp of its latest
 message from a completed history fetch, minus `-lookback` (seven days by
 default). Specifying a channel on the command line replaces its archived resume
@@ -72,12 +90,10 @@ The UTC `-time-to` is exclusive and defaults to the time Slackdump started.
 
 Slackdump searches the full window and splits at UTC midnight boundaries when
 the first page reports at least 10,000 matches or 100 pages. Reaching page 100
-also triggers a split as a precaution for the hypothetical case where Slack
-clips results and understates the first-page counts. If a capped window has
-no interior UTC midnight, discovery fails. Slackdump filters hits by their
-exact timestamp. A reply in the window can lead to a parent older than the
-window.
-Discovered threads are fetched from the parent through the exclusive end.
+also triggers a split. If a capped window has no interior UTC midnight,
+discovery fails. Slackdump filters hits by the original message timestamp,
+so edits to posts outside the window can be missed. A reply in the window
+can lead to a parent older than the window.
 
 Channel history and canvas discussions still resume. Channel exclusions and
 `-skip-stale-channels` limit discovery. An explicit channel can override the
@@ -89,18 +105,20 @@ bounds and `-skip-complete-threads` policy. Search-discovered roots bypass
 discovery. This includes channels that `-refresh` adds back after the stale
 channel filter skipped them.
 
-Choose a start with overlap to account for indexing delays. Use the same explicit
-bounds to replay a failed run.
+Choose overlapping windows to account for indexing delays. Replay a failed
+run with the same explicit bounds. Discovery runs before the archive session
+starts. A failed search-discovered thread fetch leaves the session unfinished,
+and Slackdump starts discovery again on replay.
 
-```plaintext
-slackdump resume --search-thread -time-from 2026-11-12T00:00:00 \
-  -time-to 2026-11-19T00:00:00 <archive>
+```bash
+slackdump resume --search-thread-changed-only -time-from 2026-11-12T00:00:00 \
+  -time-to 2026-11-19T00:00:00 /backups/myworkspace
 ```
 
-Search discovery runs before the archive session starts. A failed fetch for a
-search-discovered thread leaves the session unfinished. Slackdump stores no
-search checkpoint. Search coverage depends on Slack indexing, visibility, and
-retention and may miss edits or deletions.
+To refetch all threads discovered for those bounds, use `--search-thread`
+alone. Both modes rely on Slack indexing, visibility, and retention, so
+missing search hits and deletions can go undetected. Changed-only mode can
+also skip changes confined to files or other metadata.
 
 ### Deduplicating resume overlap.
 
