@@ -27,6 +27,7 @@ import (
 	"path"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -210,7 +211,7 @@ func Test_searchThreadWindow_addThreads(t *testing.T) {
 			}
 			return nil, fmt.Errorf("unexpected search cursor %q", cursor)
 		})
-		_, err = w.addThreads(t.Context(), stream.New(api, network.NoLimits), list, channels)
+		_, err = w.addThreads(t.Context(), stream.New(api, network.NoLimits), list, channels, nil)
 		require.NoError(t, err)
 		assert.Equal(t, []string{"*", "next"}, cursors)
 		require.Len(t, list.Index(), 5)
@@ -277,7 +278,7 @@ func Test_searchThreadWindow_addThreads(t *testing.T) {
 				}
 				return nil, fmt.Errorf("unexpected search query %q", query)
 			})
-			opt, err := w.addThreads(t.Context(), stream.New(api, network.NoLimits), list, channels)
+			opt, err := w.addThreads(t.Context(), stream.New(api, network.NoLimits), list, channels, nil)
 			assert.Equal(t, []string{fullQuery, leftQuery, rightQuery}, queries)
 			if tc.failRight {
 				require.ErrorContains(t, err, "thread search [2026-11-05T00:00:00Z, 2026-11-08T18:00:00Z)")
@@ -347,7 +348,7 @@ func Test_searchThreadWindow_addThreads(t *testing.T) {
 				}
 				return nil, fmt.Errorf("unexpected search query %q", args.Get("query"))
 			})
-			_, err = w.addThreads(t.Context(), stream.New(api, network.NoLimits), list, channels)
+			_, err = w.addThreads(t.Context(), stream.New(api, network.NoLimits), list, channels, nil)
 			require.NoError(t, err)
 			assert.Equal(t, 100, parentPages)
 			assert.Equal(t, []string{leftQuery, rightQuery}, children)
@@ -366,7 +367,7 @@ func Test_searchThreadWindow_addThreads(t *testing.T) {
 			}
 			return searchPage("do-not-follow", 10_000), nil
 		})
-		_, err = window.addThreads(t.Context(), stream.New(api, network.NoLimits), list, channels)
+		_, err = window.addThreads(t.Context(), stream.New(api, network.NoLimits), list, channels, nil)
 		require.ErrorContains(t, err, "thread search [2026-11-05T00:00:00Z, 2026-11-06T00:00:00Z)")
 		assert.ErrorContains(t, err, "10000 matches")
 		assert.ErrorContains(t, err, "no interior UTC midnight")
@@ -385,7 +386,7 @@ func Test_searchThreadWindow_addThreads(t *testing.T) {
 			assert.Equal(t, "search.messages", method)
 			return searchPage("", 2, searchHit("CKNOWN", old, before), searchHit("CKNOWN", explicit, after)), nil
 		})
-		_, err = window.addThreads(t.Context(), stream.New(api, network.NoLimits), list, channels)
+		_, err = window.addThreads(t.Context(), stream.New(api, network.NoLimits), list, channels, nil)
 		require.NoError(t, err)
 		require.Equal(t, 2, list.IncludeCount())
 		root, ok := list.Get("CKNOWN:" + old)
@@ -412,7 +413,7 @@ func Test_searchThreadWindow_addThreads(t *testing.T) {
 			page["messages"].(jsonObject)["pagination"] = jsonObject{"total_count": 2}
 			return page, nil
 		})
-		opt, err := w.addThreads(t.Context(), stream.New(api, network.NoLimits), list, channels)
+		opt, err := w.addThreads(t.Context(), stream.New(api, network.NoLimits), list, channels, nil)
 		require.NoError(t, err)
 		assert.NotNil(t, opt)
 		assert.Equal(t, 1, calls)
@@ -439,7 +440,7 @@ func Test_searchThreadWindow_addThreads(t *testing.T) {
 				assert.Equal(t, "search.messages", method)
 				return tc.handler(values), nil
 			})
-			_, err = w.addThreads(t.Context(), stream.New(api, network.NoLimits), list, channels)
+			_, err = w.addThreads(t.Context(), stream.New(api, network.NoLimits), list, channels, nil)
 			require.ErrorContains(t, err, tc.error)
 			assert.Equal(t, 1, list.IncludeCount())
 		})
@@ -565,11 +566,234 @@ func (c *resumeCanvasClient) CanvasThreadRoots(context.Context, string) ([]slack
 	return c.roots, nil
 }
 
+func Test_equalSearchThreadContent(t *testing.T) {
+	t.Run("empty top-level collections", func(t *testing.T) {
+		hit := slack.SearchMessage{
+			Blocks:      slack.Blocks{BlockSet: []slack.Block{}},
+			Attachments: []slack.Attachment{},
+		}
+		assert.True(t, equalSearchThreadContent(hit, &slack.Message{}))
+	})
+	for _, tc := range []struct {
+		name     string
+		archived string
+		hit      string
+		equal    bool
+	}{
+		{"unknown block object order", `{"blocks":[{"type":"new_type","n":9007199254740992,"a":{"b":true,"c":null}}]}`,
+			`{"blocks":[{"a":{"c":null,"b":true},"n":9007199254740992,"type":"new_type"}]}`, true},
+		{"unknown block numeric precision", `{"blocks":[{"type":"new_type","n":9007199254740992}]}`,
+			`{"blocks":[{"type":"new_type","n":9007199254740993}]}`, false},
+		{"array order", `{"attachments":[{"text":"a"},{"text":"b"}]}`, `{"attachments":[{"text":"b"},{"text":"a"}]}`, false},
+		{"nested null and empty", `{"blocks":[{"type":"new_type","items":null}]}`, `{"blocks":[{"type":"new_type","items":[]}]}`, false},
+		{"known nested absent and empty", `{"blocks":[{"type":"section"}]}`, `{"blocks":[{"type":"section","fields":[]}]}`, false},
+		{"unknown accessory type", `{"blocks":[{"type":"section","accessory":{"type":"new_accessory"}}]}`,
+			`{"blocks":[{"type":"section","accessory":{"type":"other_accessory"}}]}`, false},
+		{"unknown block in attachment", `{"attachments":[{"blocks":[{"type":"new_type","n":9007199254740992}]}]}`,
+			`{"attachments":[{"blocks":[{"n":9007199254740992,"type":"new_type"}]}]}`, true},
+		{"unknown nested rich text", `{"blocks":[{"type":"rich_text","elements":[{"type":"new_rich","n":1},{"type":"rich_text_section","elements":[{"type":"new_section","n":9007199254740992}]}]}]}`,
+			`{"blocks":[{"type":"rich_text","elements":[{"n":1,"type":"new_rich"},{"type":"rich_text_section","elements":[{"n":9007199254740992,"type":"new_section"}]}]}]}`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var archived slack.Message
+			require.NoError(t, json.Unmarshal([]byte(tc.archived), &archived))
+			var hit slack.SearchMessage
+			require.NoError(t, json.Unmarshal([]byte(tc.hit), &hit))
+			assert.Equal(t, tc.equal, equalSearchThreadContent(hit, &archived))
+		})
+	}
+}
+
 func Test_runResumeWithClient(t *testing.T) {
 	const parent = "1700000000.000001"
 	const known = "1794488400.000004"
 	const reply = "1794628800.000010"
 	const reply2 = "1794715200.000011"
+
+	for _, tc := range []struct {
+		name            string
+		ordinarySearch  bool
+		bothFlags       bool
+		channelCopyOnly bool
+		parentOnly      bool
+		change          func(*slack.SearchMessage)
+		laterChange     bool
+		wantFetch       bool
+	}{
+		{name: "equal"},
+		{name: "ordinary search still fetches equal hits", ordinarySearch: true, wantFetch: true},
+		{name: "both flags use comparison", bothFlags: true},
+		{name: "channel copy alone", channelCopyOnly: true, wantFetch: true},
+		{name: "parent-only fallback", parentOnly: true, wantFetch: true},
+		{name: "different text", change: func(hit *slack.SearchMessage) { hit.Text += " " }, wantFetch: true},
+		{name: "different blocks", change: func(hit *slack.SearchMessage) {
+			hit.Blocks.BlockSet = []slack.Block{slack.NewDividerBlock()}
+		}, wantFetch: true},
+		{name: "different attachments", change: func(hit *slack.SearchMessage) {
+			hit.Attachments = []slack.Attachment{{Text: "different attachment"}}
+		}, wantFetch: true},
+		{name: "search omitted archived fields", change: func(hit *slack.SearchMessage) {
+			hit.Blocks, hit.Attachments = slack.Blocks{}, nil
+		}, wantFetch: true},
+		{name: "later changed hit queues the root once", laterChange: true, wantFetch: true},
+	} {
+		t.Run("changed-only "+tc.name, func(t *testing.T) {
+			configureSearchResume(t)
+			resumeFlags.SearchThread = tc.ordinarySearch || tc.bothFlags
+			resumeFlags.SearchThreadChangedOnly = !tc.ordinarySearch
+			root := testSlackMessage(parent, parent, "canonical parent", "")
+			archived := testSlackMessage(reply, parent, "archived reply", "")
+			require.NoError(t, json.Unmarshal([]byte(`[{"type":"section","text":{"type":"mrkdwn","text":"archived block"}}]`), &archived.Blocks))
+			archived.Attachments = []slack.Attachment{{Text: "archived attachment"}}
+			second := testSlackMessage(reply2, parent, "second reply", "")
+			history := chunk.Chunk{Type: chunk.CMessages, ChannelID: "COWNER", IsLast: true}
+			thread := chunk.Chunk{Type: chunk.CThreadMessages, ChannelID: "COWNER", IsLast: true, Parent: &root, ThreadTS: parent}
+			thread.Messages = []slack.Message{root, archived, second}
+			if tc.channelCopyOnly {
+				history.Messages = []slack.Message{archived}
+				thread.Messages = nil
+			}
+			if tc.parentOnly {
+				cfg.Oldest = cfg.TimeValue(time.Unix(1699999999, 0))
+				thread.Messages = []slack.Message{root}
+			}
+			dir, conn := testArchive(t, history, thread)
+
+			hit := searchHit("COWNER", parent, reply)
+			hit.Text, hit.Blocks, hit.Attachments = archived.Text, archived.Blocks, archived.Attachments
+			if tc.parentOnly {
+				hit = searchHit("COWNER", parent, parent)
+				hit.Text = root.Text
+			}
+			if tc.change != nil {
+				tc.change(&hit)
+			}
+			hits := []slack.SearchMessage{hit}
+			if tc.laterChange {
+				later := searchHit("COWNER", parent, reply2)
+				later.Text = "edited search copy of second reply"
+				hits = append(hits, later, later)
+			}
+			canonical := testSlackMessage(reply, parent, "canonical reply from conversations.replies", "")
+			var fetches atomic.Int32
+			api := testResumeClient(func(method string, args url.Values) (jsonObject, error) {
+				switch method {
+				case "search.messages":
+					return searchPage("", len(hits), hits...), nil
+				case "conversations.history":
+					return historyPage(""), nil
+				case "conversations.replies":
+					fetches.Add(1)
+					assert.Equal(t, "COWNER", args.Get("channel"))
+					assert.Equal(t, parent, args.Get("ts"))
+					assert.Equal(t, "1700000000.000000", args.Get("oldest"))
+					return historyPage("", root, canonical, second), nil
+				default:
+					return commonResumeMethod(method, args), nil
+				}
+			})
+			require.NoError(t, runResumeWithClient(t.Context(), CmdResume, []string{dir}, testResumeStarter(api)))
+			assert.Equal(t, []bool{true, true}, sessionFinishes(t, conn))
+			var stored []string
+			require.NoError(t, conn.Select(&stored, `
+SELECT M.TXT FROM MESSAGE M JOIN CHUNK C ON C.ID = M.CHUNK_ID
+WHERE C.SESSION_ID = 2 AND C.TYPE_ID = ? ORDER BY M.ID`, chunk.CThreadMessages))
+			if tc.wantFetch {
+				assert.Equal(t, int32(1), fetches.Load())
+				assert.Equal(t, []string{root.Text, canonical.Text, second.Text}, stored)
+			} else {
+				assert.Zero(t, fetches.Load())
+				assert.Empty(t, stored)
+			}
+			var searchRows int
+			require.NoError(t, conn.Get(&searchRows, "SELECT COUNT(*) FROM SEARCH_MESSAGE"))
+			assert.Zero(t, searchRows)
+		})
+	}
+
+	t.Run("changed-only fetch failure invalidates equal baseline until replay", func(t *testing.T) {
+		configureSearchResume(t)
+		resumeFlags.SearchThread, resumeFlags.SearchThreadChangedOnly = false, true
+		root := testSlackMessage(parent, parent, "parent", "")
+		first := testSlackMessage(reply, parent, "unchanged reply", "")
+		second := testSlackMessage(reply2, parent, "new reply", "")
+		firstHit := searchHit("COWNER", parent, reply)
+		firstHit.Text = first.Text
+		secondHit := searchHit("COWNER", parent, reply2)
+		secondHit.Text = second.Text
+		dir, conn := testArchive(t,
+			chunk.Chunk{Type: chunk.CMessages, ChannelID: "COWNER", IsLast: true},
+			chunk.Chunk{Type: chunk.CThreadMessages, ChannelID: "COWNER", IsLast: true, Parent: &root, ThreadTS: parent,
+				Messages: []slack.Message{root, first}, Count: 2},
+		)
+		replay := false
+		var fetches atomic.Int32
+		api := testResumeClient(func(method string, args url.Values) (jsonObject, error) {
+			switch method {
+			case "search.messages":
+				if replay {
+					return searchPage("", 1, firstHit), nil
+				}
+				return searchPage("", 2, firstHit, secondHit), nil
+			case "conversations.history":
+				return historyPage(""), nil
+			case "conversations.replies":
+				if args.Get("cursor") != "" {
+					return jsonObject{"ok": false, "error": "thread_not_found"}, nil
+				}
+				fetches.Add(1)
+				if replay {
+					return historyPage("", root, first, second), nil
+				}
+				return historyPage("next", root, first), nil
+			default:
+				return commonResumeMethod(method, args), nil
+			}
+		})
+		run := func() error {
+			return runResumeWithClient(t.Context(), CmdResume, []string{dir}, testResumeStarter(api))
+		}
+		require.ErrorContains(t, run(), "thread_not_found")
+		assert.Equal(t, []bool{true, false}, sessionFinishes(t, conn))
+		var partial int
+		require.NoError(t, conn.Get(&partial, `
+SELECT COUNT(*) FROM MESSAGE M JOIN CHUNK C ON C.ID = M.CHUNK_ID WHERE C.SESSION_ID = 2 AND M.TS = ?`, reply))
+		require.Equal(t, 1, partial)
+
+		replay = true
+		require.NoError(t, run())
+		assert.Equal(t, int32(2), fetches.Load())
+		assert.Equal(t, []bool{true, false, true}, sessionFinishes(t, conn))
+		require.NoError(t, run())
+		assert.Equal(t, int32(2), fetches.Load())
+		assert.Equal(t, []bool{true, false, true, true}, sessionFinishes(t, conn))
+	})
+
+	t.Run("changed-only lookup failure precedes archive session", func(t *testing.T) {
+		configureSearchResume(t)
+		resumeFlags.SearchThreadChangedOnly = true
+		root := testSlackMessage(parent, parent, "parent", "")
+		dir, conn := testArchive(t,
+			chunk.Chunk{Type: chunk.CMessages, ChannelID: "COWNER", IsLast: true},
+			chunk.Chunk{Type: chunk.CThreadMessages, ChannelID: "COWNER", IsLast: true, Parent: &root, ThreadTS: parent,
+				Messages: []slack.Message{root, testSlackMessage(reply, parent, "reply", "")}, Count: 2},
+		)
+		_, err := conn.Exec("UPDATE MESSAGE SET DATA = ? WHERE TS = ?", []byte("broken JSON"), reply)
+		require.NoError(t, err)
+		api := testResumeClient(func(method string, args url.Values) (jsonObject, error) {
+			switch method {
+			case "search.messages":
+				return searchPage("", 1, searchHit("COWNER", parent, reply)), nil
+			case "auth.test":
+				return commonResumeMethod(method, args), nil
+			default:
+				return nil, fmt.Errorf("unexpected Slack call %s", method)
+			}
+		})
+		err = runResumeWithClient(t.Context(), CmdResume, []string{dir}, testResumeStarter(api))
+		require.ErrorContains(t, err, "look up archived thread")
+		assert.Equal(t, []bool{true}, sessionFinishes(t, conn))
+	})
 
 	for _, tc := range []struct {
 		name          string

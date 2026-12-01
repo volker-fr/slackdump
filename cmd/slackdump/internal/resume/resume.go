@@ -65,6 +65,9 @@ type ResumeParams struct {
 	// SearchThread discovers thread roots from hits in the requested window
 	// instead of polling ordinary stored threads.
 	SearchThread bool
+	// SearchThreadChangedOnly skips search-discovered threads when their
+	// matched messages agree with the archive. It implies SearchThread.
+	SearchThreadChangedOnly bool
 	// RecordOnlyNewUsers if set to false (default), records only updated or
 	// new users. If set to true, records all users from the workspace again,
 	// not just changed.
@@ -153,10 +156,11 @@ func runResumeWithClient(ctx context.Context, cmd *base.Command, args []string, 
 
 	lookback := time.Duration((*duration.Duration)(resumeFlags.Lookback).ToTimeDuration())
 	channelCutoff := computeCutoff(resumeFlags.SkipStaleChannels)
+	searchThreads := resumeFlags.SearchThread || resumeFlags.SearchThreadChangedOnly
 	var result latestResult
 	var searchChannels map[string]struct{}
 	var inferredStart time.Time
-	if resumeFlags.SearchThread {
+	if searchThreads {
 		historySource, ok := src.(interface {
 			ResumeChannelHistory(context.Context) (map[string]time.Time, error)
 		})
@@ -176,18 +180,18 @@ func runResumeWithClient(ctx context.Context, cmd *base.Command, args []string, 
 		return fmt.Errorf("error loading latest timestamps: %w", err)
 	}
 	decision := decideResume(result)
-	if resumeFlags.SearchThread {
+	if searchThreads {
 		decision = decideSearchResume(result, resumeFlags.Refresh)
 	}
 	switch decision {
 	case resumeDecisionInvalidArchive:
 		base.SetExitStatus(base.SInvalidParameters)
-		if resumeFlags.SearchThread {
+		if searchThreads {
 			return fmt.Errorf("archive %s has no ordinary channel history; specify a channel or a thread to resume", dir)
 		}
 		return fmt.Errorf("the archive does not contain any data: %s", dir)
 	case resumeDecisionNoop:
-		if resumeFlags.SearchThread {
+		if searchThreads {
 			cfg.Log.InfoContext(ctx, "no channels or explicit threads to resume", "database", dir, "skipped_stale", result.skippedStale)
 		} else {
 			cfg.Log.InfoContext(ctx, "all resume entities were skipped by stale filters", "database", dir, "skipped", result.skippedStale)
@@ -196,12 +200,21 @@ func runResumeWithClient(ctx context.Context, cmd *base.Command, args []string, 
 	}
 
 	var searchWindow searchThreadWindow
+	var baseline searchThreadBaseline
 	if len(searchChannels) > 0 {
 		start := structures.NVLTime(time.Time(cfg.Oldest), inferredStart)
 		searchWindow, err = newSearchThreadWindow(start, time.Time(cfg.Latest))
 		if err != nil {
 			base.SetExitStatus(base.SInvalidParameters)
 			return err
+		}
+		if resumeFlags.SearchThreadChangedOnly {
+			var ok bool
+			baseline, ok = src.(searchThreadBaseline)
+			if !ok {
+				base.SetExitStatus(base.SApplicationError)
+				return errors.New("archive does not support thread message comparison")
+			}
 		}
 	}
 
@@ -223,17 +236,11 @@ func runResumeWithClient(ctx context.Context, cmd *base.Command, args []string, 
 	}
 
 	archiveDir := src.Name()
-	// closing off the sourcer, as we don't need it anymore.
-	if err := src.Close(); err != nil {
-		base.SetExitStatus(base.SApplicationError)
-		return fmt.Errorf("error closing source: %w", err)
-	}
-
 	// Discovery must finish before DBController opens a new archive session.
 	var searchOpt stream.Option
-	if resumeFlags.SearchThread {
+	if searchThreads {
 		if len(searchChannels) > 0 {
-			searchOpt, err = searchWindow.addThreads(ctx, stream.New(client, cfg.Limits), result.list, searchChannels)
+			searchOpt, err = searchWindow.addThreads(ctx, stream.New(client, cfg.Limits), result.list, searchChannels, baseline)
 		} else {
 			err = ctx.Err()
 		}
@@ -241,6 +248,10 @@ func runResumeWithClient(ctx context.Context, cmd *base.Command, args []string, 
 			base.SetExitStatus(base.SApplicationError)
 			return err
 		}
+	}
+	if err := src.Close(); err != nil {
+		base.SetExitStatus(base.SApplicationError)
+		return fmt.Errorf("error closing source: %w", err)
 	}
 
 	// connecting to the database in read-write mode.

@@ -1068,6 +1068,96 @@ func TestSource_ResumeChannelHistory(t *testing.T) {
 	}
 }
 
+func TestSource_ResumeThreadMessage(t *testing.T) {
+	const parentTS = "1700000000.000001"
+	const otherParentTS = "1700000000.000002"
+	const replyTS = "1700000000.000003"
+	const parentID = 1700000000000001
+	const replyID = 1700000000000003
+
+	msg := func(ts, parent, text string) slack.Message {
+		return slack.Message{Msg: slack.Msg{Type: "message", Timestamp: ts, ThreadTimestamp: parent, Text: text}}
+	}
+	newSession := func(t *testing.T, conn *sqlx.DB) *DBP {
+		t.Helper()
+		db, err := New(t.Context(), conn, SessionInfo{})
+		require.NoError(t, err)
+		return db
+	}
+	insert := func(t *testing.T, db *DBP, kind chunk.ChunkType, channel string, threadOnly bool, message slack.Message) int64 {
+		t.Helper()
+		id, err := db.InsertChunk(t.Context(), &chunk.Chunk{
+			Type: kind, ChannelID: channel, ThreadOnly: threadOnly, Messages: []slack.Message{message}, Count: 1,
+		})
+		require.NoError(t, err)
+		return id
+	}
+	t.Run("newest ordinary reply in the channel and thread", func(t *testing.T) {
+		conn := testDB(t)
+		src := &Source{conn: conn}
+		finished := newSession(t, conn)
+		insert(t, finished, chunk.CThreadMessages, "COWNER", false, msg(replyTS, parentTS, "older reply"))
+		insert(t, finished, chunk.CThreadMessages, "COWNER", false, msg(replyTS, parentTS, "latest reply"))
+		insert(t, finished, chunk.CThreadMessages, "COWNER", false, msg(replyTS, otherParentTS, "wrong parent"))
+		insert(t, finished, chunk.CThreadMessages, "COTHER", false, msg(replyTS, parentTS, "wrong channel"))
+		insert(t, finished, chunk.CMessages, "COWNER", false, msg(replyTS, parentTS, "channel copy"))
+		insert(t, finished, chunk.CCanvasThreadMessages, "COWNER", false, msg(replyTS, parentTS, "canvas copy"))
+		require.NoError(t, finished.Finish())
+
+		got, err := src.ResumeThreadMessage(t.Context(), "COWNER", parentID, replyID)
+		require.NoError(t, err)
+		require.NotNil(t, got)
+		assert.Equal(t, "latest reply", got.Text)
+		got, err = src.ResumeThreadMessage(t.Context(), "CMISSING", parentID, replyID)
+		require.NoError(t, err)
+		assert.Nil(t, got)
+
+		unfinished := newSession(t, conn)
+		insert(t, unfinished, chunk.CThreadMessages, "COWNER", true, msg(replyTS, parentTS, "unfinished reply"))
+		require.NoError(t, unfinished.Close())
+		got, err = src.ResumeThreadMessage(t.Context(), "COWNER", parentID, replyID)
+		require.NoError(t, err)
+		assert.Nil(t, got)
+	})
+
+	t.Run("parent requires reply evidence from the same fetch class", func(t *testing.T) {
+		conn := testDB(t)
+		src := &Source{conn: conn}
+		previous := newSession(t, conn)
+		reply := msg(replyTS, parentTS, "reply")
+		insert(t, previous, chunk.CThreadMessages, "CFALLBACK", true, reply)
+		require.NoError(t, previous.Finish())
+
+		finished := newSession(t, conn)
+		parent := msg(parentTS, parentTS, "parent")
+		insert(t, finished, chunk.CThreadMessages, "CFALLBACK", true, parent)
+		insert(t, finished, chunk.CThreadMessages, "CFALLBACK", false, reply)
+		insert(t, finished, chunk.CCanvasThreadMessages, "CFALLBACK", true, reply)
+		insert(t, finished, chunk.CThreadMessages, "COTHER", true, reply)
+		insert(t, finished, chunk.CThreadMessages, "CFALLBACK", true, msg(replyTS, otherParentTS, "other reply"))
+
+		legacyChunk := insert(t, finished, chunk.CThreadMessages, "CLEGACY", false, parent)
+		insert(t, finished, chunk.CThreadMessages, "CLEGACY", false, reply)
+		_, err := conn.Exec("UPDATE CHUNK SET THREAD_ONLY = NULL WHERE ID = ?", legacyChunk)
+		require.NoError(t, err)
+
+		placeholder := slack.Message{Msg: slack.Msg{Timestamp: parentTS, ThreadTimestamp: parentTS}}
+		insert(t, finished, chunk.CThreadMessages, "CPLACEHOLDER", true, placeholder)
+		insert(t, finished, chunk.CThreadMessages, "CPLACEHOLDER", true, reply)
+		require.NoError(t, finished.Finish())
+
+		for _, channel := range []string{"CFALLBACK", "CPLACEHOLDER"} {
+			got, err := src.ResumeThreadMessage(t.Context(), channel, parentID, parentID)
+			require.NoError(t, err)
+			assert.Nil(t, got, channel)
+		}
+		got, err := src.ResumeThreadMessage(t.Context(), "CLEGACY", parentID, parentID)
+		require.NoError(t, err)
+		require.NotNil(t, got)
+		assert.Equal(t, parent.Text, got.Text)
+	})
+}
+
 func TestSource_Latest(t *testing.T) {
 	type fields struct {
 		conn     *sqlx.DB

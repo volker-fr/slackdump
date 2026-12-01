@@ -58,13 +58,37 @@ Resume reads the existing database to determine where each channel left off.
 It fetches new messages with a lookback window that can include already
 archived messages.
 
-Slack search can discover recent thread activity, including replies to older
-parents.
+### Search for thread activity
+
+Both search modes use Slack's `is:thread` search to find activity in archived
+and explicitly included channels. A reply inside the window can lead to a
+parent older than the window.
+
+Use `--search-thread-changed-only` for recurring backups with overlapping
+windows. It skips a thread when every search hit for that thread matches a
+usable archived copy. The flag enables search on its own and takes precedence
+if both search flags are set.
 
 ```bash
-slackdump resume --search-thread /backups/myworkspace
-slackdump resume --search-thread -lookback p28d /backups/myworkspace
+slackdump resume --search-thread-changed-only -lookback p28d /backups/myworkspace
 ```
+
+Slackdump compares each hit with the newest ordinary thread copy of that
+message in the same channel and thread, using the fields decoded by the Slack
+SDK. It compares text exactly and compares blocks and attachments by
+structure, including list order. Absent and empty lists match at the top
+level of blocks and attachments. Any difference triggers a fetch, including
+when search omits a field that has content in the archive. A missing copy or a
+newest copy from an unfinished session also triggers a fetch. A usable parent
+is a non-placeholder copy with a real reply in the same ordinary thread and
+finished session. Both records must come from the same kind of thread
+retrieval, either direct or discovered through channel history.
+
+Use `--search-thread` by itself to fetch every thread discovered by search.
+This is also the mode to use with `-files=true` when backfilling files attached
+to those threads. In either mode, Slackdump fetches each selected thread once,
+from its parent up to the exclusive cutoff, and archives the messages
+returned by Slack's thread API.
 
 The search start is inclusive. If you omit `-time-from`, Slackdump uses the
 earliest resume start among the channels left after exclusions and stale-channel
@@ -75,20 +99,28 @@ with the supplied date, if any. Undated channels share the search window. If
 the scope has channels but none has a date, supply `-time-from`. The end is
 exclusive and defaults to the time Slackdump started.
 
-Use overlapping windows for ongoing backups and replay the same explicit bounds
-after a failure.
+Choose overlapping windows to account for delays in Slack indexing. If a run
+fails, replay the same explicit bounds. To refetch all threads search finds
+for those bounds, run the same window with plain `--search-thread`.
 
 ```bash
-slackdump resume --search-thread -time-from 2026-11-12T00:00:00 \
+slackdump resume --search-thread-changed-only -time-from 2026-11-12T00:00:00 \
+  -time-to 2026-11-19T00:00:00 /backups/myworkspace
+
+slackdump resume --search-thread -files=true -time-from 2026-11-12T00:00:00 \
   -time-to 2026-11-19T00:00:00 /backups/myworkspace
 ```
 
-This mode takes precedence over `-threads` in the search scope. Channel history,
-canvas discussions, and explicit thread links keep their normal processing.
-Channel history uses `-time-from` as a fallback for channels without their own
-start. Channels added by `-refresh` outside the search scope use ordinary
-history-based thread discovery. Search depends on Slack indexing, visibility,
-and retention.
+Both modes take precedence over `-threads` within the search scope. Channel
+history, canvas discussions, and explicit thread links keep their usual
+processing. Channel history uses `-time-from` as a fallback for channels
+without their own start. Channels added by `-refresh` outside the search
+scope use ordinary history-based thread discovery.
+
+Slack indexing, visibility, and retention can limit what either mode finds.
+Search uses the original message timestamp, so deletions, unreturned hits,
+and edits to posts outside the window can go undetected. Changed-only mode
+can also skip changes confined to files or other metadata.
 
 See the [Troubleshooting](troubleshooting.md#resume--incremental-backups) page
 if resume hangs or is unexpectedly slow.

@@ -39,15 +39,20 @@
 package resume
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
 	"net/url"
+	"reflect"
+	"slices"
 	"strings"
 	"text/tabwriter"
 	"time"
 
+	"github.com/google/go-cmp/cmp"
 	"github.com/rusq/slack"
 
 	"github.com/rusq/slackdump/v4/cmd/slackdump/internal/cfg"
@@ -59,6 +64,7 @@ import (
 func registerThreadFlags() {
 	CmdResume.Flag.BoolVar(&resumeFlags.IncludeThreads, "threads", false, "include threads (slow, and flaky business)")
 	CmdResume.Flag.BoolVar(&resumeFlags.SearchThread, "search-thread", false, "discover ordinary threads with Slack search instead of polling known threads")
+	CmdResume.Flag.BoolVar(&resumeFlags.SearchThreadChangedOnly, "search-thread-changed-only", false, "use Slack thread search and fetch threads with new or differing hits")
 	CmdResume.Flag.BoolVar(&resumeFlags.SkipCompleteThreads, "skip-complete-threads", false, "skip threads where DB already has all replies (faster, but won't detect edits/deletes)")
 	CmdResume.Flag.Var(resumeFlags.SkipStaleThreads, "skip-stale-threads", "skip thread entities whose latest reply is older than this `duration` (default: disabled)")
 }
@@ -206,7 +212,11 @@ func decideSearchResume(result latestResult, refresh bool) resumeDecision {
 	return resumeDecisionNoop
 }
 
-func (w searchThreadWindow) addThreads(ctx context.Context, s *stream.Stream, list *structures.EntityList, channels map[string]struct{}) (stream.Option, error) {
+type searchThreadBaseline interface {
+	ResumeThreadMessage(ctx context.Context, channelID string, parentID, messageID int64) (*slack.Message, error)
+}
+
+func (w searchThreadWindow) addThreads(ctx context.Context, s *stream.Stream, list *structures.EntityList, channels map[string]struct{}, baseline searchThreadBaseline) (stream.Option, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -300,6 +310,18 @@ func (w searchThreadWindow) addThreads(ctx context.Context, s *stream.Stream, li
 				if _, exists := roots[root]; exists {
 					continue
 				}
+				if _, exists := pending[root]; exists {
+					continue
+				}
+				if baseline != nil {
+					archived, err := baseline.ResumeThreadMessage(ctx, root.Channel, parentTS.UnixMicro(), hitTS.UnixMicro())
+					if err != nil {
+						return fmt.Errorf("look up archived thread %s message %s: %w", root, hit.Timestamp, err)
+					}
+					if archived != nil && equalSearchThreadContent(hit, archived) {
+						continue
+					}
+				}
 				pending[root] = parentTS
 			}
 			if page.NextCursor == "" && rawMatches < total {
@@ -351,6 +373,65 @@ func (w searchThreadWindow) addThreads(ctx context.Context, s *stream.Stream, li
 
 	list.Overlay(structures.NewEntityListFromItems(items...))
 	return stream.OptSearchThreadResume(channels, roots), nil
+}
+
+var slackThreadContentOptions = cmp.Options{
+	// The SDK keeps opaque block JSON in private fields.
+	cmp.Exporter(func(t reflect.Type) bool {
+		return t.PkgPath() == reflect.TypeFor[slack.Blocks]().PkgPath()
+	}),
+	cmp.Comparer(equalOpaqueJSON),
+	cmp.FilterPath(isOpaqueRichTextField, cmp.Comparer(func(a, b string) bool {
+		return equalOpaqueJSON(json.RawMessage(a), json.RawMessage(b))
+	})),
+}
+
+func equalSearchThreadContent(hit slack.SearchMessage, archived *slack.Message) bool {
+	// EqualFunc handles nil and empty top-level lists alike. Compare the
+	// decoded elements directly so that distinction survives inside them.
+	return hit.Text == archived.Text &&
+		slices.EqualFunc(hit.Blocks.BlockSet, archived.Blocks.BlockSet, func(a, b slack.Block) bool {
+			return cmp.Equal(a, b, slackThreadContentOptions)
+		}) &&
+		slices.EqualFunc(hit.Attachments, archived.Attachments, func(a, b slack.Attachment) bool {
+			return cmp.Equal(a, b, slackThreadContentOptions)
+		})
+}
+
+func isOpaqueRichTextField(path cmp.Path) bool {
+	field, ok := path.Last().(cmp.StructField)
+	if !ok || field.Name() != "Raw" {
+		return false
+	}
+	switch path.Index(-2).Type() {
+	case reflect.TypeFor[slack.RichTextUnknown](), reflect.TypeFor[slack.RichTextSectionUnknownElement]():
+		return true
+	}
+	return false
+}
+
+func equalOpaqueJSON(a, b json.RawMessage) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	if bytes.Equal(a, b) {
+		return true
+	}
+	left, err := decodeOpaqueJSON(a)
+	if err != nil {
+		return false
+	}
+	right, err := decodeOpaqueJSON(b)
+	return err == nil && reflect.DeepEqual(left, right)
+}
+
+func decodeOpaqueJSON(data json.RawMessage) (any, error) {
+	// Object key order is immaterial. Keep numeric values at full precision.
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.UseNumber()
+	var content any
+	err := decoder.Decode(&content)
+	return content, err
 }
 
 // parseSearchThreadRoot identifies the root from thread_ts. The permalink
