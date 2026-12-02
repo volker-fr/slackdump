@@ -1020,7 +1020,7 @@ WHERE C.SESSION_ID = 2 AND C.TYPE_ID = ? AND C.CHANNEL_ID = 'COWNER' AND C.FINAL
 		assert.Equal(t, []string{root.Text}, finalMessages)
 		var files []string
 		require.NoError(t, conn.Select(&files, `SELECT F.ID FROM FILE F JOIN CHUNK C ON C.ID = F.CHUNK_ID WHERE C.SESSION_ID = 2 ORDER BY F.ID`))
-		assert.Equal(t, []string{"FCANVAS", "FHISTORY", "FREPLY", "FREPLYSECOND", "FREPLYTHIRD", "FROOT"}, files)
+		assert.Equal(t, []string{"FCANVAS", "FHISTORY", "FREPLY", "FREPLYSECOND", "FREPLYTHIRD"}, files)
 		var types []int
 		require.NoError(t, conn.Select(&types, `SELECT DISTINCT TYPE_ID FROM CHUNK WHERE SESSION_ID = 2`))
 		assert.Contains(t, types, int(chunk.CCanvasMessages))

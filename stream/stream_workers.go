@@ -153,11 +153,6 @@ func (cs *Stream) threadWorker(ctx context.Context, proc processor.Conversations
 					if err != nil {
 						return false, err
 					}
-					if firstPage {
-						if err := procFiles(ctx, proc, channel, parent); err != nil {
-							return false, err
-						}
-					}
 				} else if firstPage && req.threadOnly && cs.skipThread != nil && cs.skipThread(ctx, req.fetch.channelID, req.fetch.threadTS, msgs[0].ReplyCount) {
 					slog.DebugContext(ctx, "skipping complete thread", "channel_id", req.fetch.channelID, "thread_ts", req.fetch.threadTS, "reply_count", msgs[0].ReplyCount)
 					return false, nil

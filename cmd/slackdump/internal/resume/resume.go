@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"text/tabwriter"
 	"time"
 
 	"github.com/jmoiron/sqlx"
@@ -96,7 +97,6 @@ type ResumeParams struct {
 
 var resumeFlags = ResumeParams{
 	Lookback:          (*extDuration)(duration.FromTimeDuration(7 * 24 * time.Hour)),
-	SkipStaleThreads:  new(extDuration),
 	SkipStaleChannels: new(extDuration),
 }
 
@@ -235,7 +235,6 @@ func runResumeWithClient(ctx context.Context, cmd *base.Command, args []string, 
 		return fmt.Errorf("error ensuring the same workspace: %w", err)
 	}
 
-	archiveDir := src.Name()
 	// Discovery must finish before DBController opens a new archive session.
 	var searchOpt stream.Option
 	if searchThreads {
@@ -271,26 +270,17 @@ func runResumeWithClient(ctx context.Context, cmd *base.Command, args []string, 
 	}
 	// inclusive is false, because we don't want to include the latest message
 	// which is already in the database.
-	streamOpts := []stream.Option{
-		stream.OptInclusive(false),
-		stream.OptIncludeOlderCanvasRoots(),
-	}
+	streamOpts := []stream.Option{stream.OptInclusive(false)}
+	streamOpts = append(streamOpts, threadResumeOptions(wconn, resumeFlags.SkipCompleteThreads)...)
 	if searchOpt != nil {
 		streamOpts = append(streamOpts, searchOpt)
-	}
-	if resumeFlags.SkipCompleteThreads {
-		streamOpts = append(
-			streamOpts,
-			stream.OptSkipThreadFunc(dbase.NewThreadSkipper(wconn)),
-			stream.OptSkipCanvasThreadFunc(dbase.NewCanvasThreadSkipper(wconn)),
-		)
 	}
 	ctrl, err := archive.DBController(
 		ctx,
 		cmd.Name(),
 		wconn,
 		client,
-		archiveDir,
+		dir,
 		cf,
 		streamOpts,
 		archive.WithFileDeduplication(),
@@ -360,6 +350,80 @@ func runDedupeAfterFinish(ctx context.Context, conn *sqlx.DB, dir string, enable
 		Database: dir,
 	})
 	return err
+}
+
+type latestResult struct {
+	list          *structures.EntityList
+	hasSourceData bool
+	skippedStale  int
+}
+
+func latest(ctx context.Context, src source.Resumer, includeThreads bool, skipCompleteThreads bool, lookBack time.Duration, threadCutoff, channelCutoff *time.Time, other *structures.EntityList) (latestResult, error) {
+	if lookBack > 0 {
+		lookBack = -lookBack
+	}
+	latest, err := src.Latest(ctx)
+	if err != nil {
+		return latestResult{}, fmt.Errorf("error loading latest timestamps: %w", err)
+	}
+	result := latestResult{
+		list:          &structures.EntityList{},
+		hasSourceData: len(latest) > 0,
+	}
+	if len(latest) == 0 && (other == nil || other.IsEmpty()) {
+		return result, nil
+	}
+
+	if cfg.Verbose {
+		strlatest(latest)
+	}
+
+	ei := make([]structures.EntityItem, 0, len(latest))
+	for sl, ts := range latest {
+		if sl.IsThread() && !includeThreads {
+			continue
+		}
+		if sl.IsThread() && threadCutoff != nil && ts.Before(*threadCutoff) {
+			result.skippedStale++
+			continue
+		}
+		if !sl.IsThread() && channelCutoff != nil && ts.Before(*channelCutoff) {
+			result.skippedStale++
+			continue
+		}
+		item := structures.EntityItem{
+			Id:      sl.String(),
+			Oldest:  ts.Add(lookBack),
+			Latest:  time.Time(cfg.Latest),
+			Include: true,
+		}
+		ei = append(ei, item)
+		debugprint(fmt.Sprintf("%s: %d->%d", item.Id, ts.UTC().UnixMicro(), item.Oldest.UnixMicro()))
+	}
+	el := structures.NewEntityListFromItems(ei...)
+	el.Overlay(other)
+	result.list = el
+
+	return result, nil
+}
+
+func debugprint(a ...any) {
+	if cfg.Verbose {
+		fmt.Println(a...)
+	}
+}
+
+func strlatest(l map[structures.SlackLink]time.Time) string {
+	var buf strings.Builder
+	tw := tabwriter.NewWriter(&buf, 0, 0, 1, ' ', 0)
+	fmt.Fprintln(tw, "Group ID\tLatest")
+	for gid, ts := range l {
+		fmt.Fprintf(tw, "%s\t%s\n", gid, ts.Format("2006-01-02 15:04:05 MST"))
+	}
+	if err := tw.Flush(); err != nil {
+		slog.Error("flushing went wrong", "error", err)
+	}
+	return buf.String()
 }
 
 func ensureSameWorkspace(ctx context.Context, src source.Sourcer, info *slackdump.WorkspaceInfo) error {
