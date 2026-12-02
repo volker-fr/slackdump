@@ -44,20 +44,19 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log/slog"
 	"net/url"
 	"reflect"
 	"slices"
 	"strings"
-	"text/tabwriter"
 	"time"
 
 	"github.com/google/go-cmp/cmp"
+	"github.com/jmoiron/sqlx"
 	"github.com/rusq/slack"
 
 	"github.com/rusq/slackdump/v4/cmd/slackdump/internal/cfg"
+	"github.com/rusq/slackdump/v4/internal/chunk/backend/dbase"
 	"github.com/rusq/slackdump/v4/internal/structures"
-	"github.com/rusq/slackdump/v4/source"
 	"github.com/rusq/slackdump/v4/stream"
 )
 
@@ -66,81 +65,21 @@ func registerThreadFlags() {
 	CmdResume.Flag.BoolVar(&resumeFlags.SearchThread, "search-thread", false, "discover ordinary threads with Slack search instead of polling known threads")
 	CmdResume.Flag.BoolVar(&resumeFlags.SearchThreadChangedOnly, "search-thread-changed-only", false, "use Slack thread search and fetch threads with new or differing hits")
 	CmdResume.Flag.BoolVar(&resumeFlags.SkipCompleteThreads, "skip-complete-threads", false, "skip threads where DB already has all replies (faster, but won't detect edits/deletes)")
+	resumeFlags.SkipStaleThreads = new(extDuration)
 	CmdResume.Flag.Var(resumeFlags.SkipStaleThreads, "skip-stale-threads", "skip thread entities whose latest reply is older than this `duration` (default: disabled)")
 }
 
-type latestResult struct {
-	list          *structures.EntityList
-	hasSourceData bool
-	skippedStale  int
-}
-
-func latest(ctx context.Context, src source.Resumer, includeThreads bool, skipCompleteThreads bool, lookBack time.Duration, threadCutoff, channelCutoff *time.Time, other *structures.EntityList) (latestResult, error) {
-	if lookBack > 0 {
-		lookBack = -lookBack
+// threadResumeOptions groups options for ordinary message threads and canvas
+// discussions because --skip-complete-threads controls completeness checks for both.
+func threadResumeOptions(conn *sqlx.DB, skipComplete bool) []stream.Option {
+	opts := []stream.Option{stream.OptIncludeOlderCanvasRoots()}
+	if skipComplete {
+		opts = append(opts,
+			stream.OptSkipThreadFunc(dbase.NewThreadSkipper(conn)),
+			stream.OptSkipCanvasThreadFunc(dbase.NewCanvasThreadSkipper(conn)),
+		)
 	}
-	latest, err := src.Latest(ctx)
-	if err != nil {
-		return latestResult{}, fmt.Errorf("error loading latest timestamps: %w", err)
-	}
-	result := latestResult{
-		list:          &structures.EntityList{},
-		hasSourceData: len(latest) > 0,
-	}
-	if len(latest) == 0 && (other == nil || other.IsEmpty()) {
-		return result, nil
-	}
-
-	if cfg.Verbose {
-		strlatest(latest)
-	}
-
-	ei := make([]structures.EntityItem, 0, len(latest))
-	for sl, ts := range latest {
-		if sl.IsThread() && !includeThreads {
-			continue
-		}
-		if sl.IsThread() && threadCutoff != nil && ts.Before(*threadCutoff) {
-			result.skippedStale++
-			continue
-		}
-		if !sl.IsThread() && channelCutoff != nil && ts.Before(*channelCutoff) {
-			result.skippedStale++
-			continue
-		}
-		item := structures.EntityItem{
-			Id:      sl.String(),
-			Oldest:  ts.Add(lookBack),
-			Latest:  time.Time(cfg.Latest),
-			Include: true,
-		}
-		ei = append(ei, item)
-		debugprint(fmt.Sprintf("%s: %d->%d", item.Id, ts.UTC().UnixMicro(), item.Oldest.UnixMicro()))
-	}
-	el := structures.NewEntityListFromItems(ei...)
-	el.Overlay(other)
-	result.list = el
-
-	return result, nil
-}
-
-func debugprint(a ...any) {
-	if cfg.Verbose {
-		fmt.Println(a...)
-	}
-}
-
-func strlatest(l map[structures.SlackLink]time.Time) string {
-	var buf strings.Builder
-	tw := tabwriter.NewWriter(&buf, 0, 0, 1, ' ', 0)
-	fmt.Fprintln(tw, "Group ID\tLatest")
-	for gid, ts := range l {
-		fmt.Fprintf(tw, "%s\t%s\n", gid, ts.Format("2006-01-02 15:04:05 MST"))
-	}
-	if err := tw.Flush(); err != nil {
-		slog.Error("flushing went wrong", "error", err)
-	}
-	return buf.String()
+	return opts
 }
 
 type searchThreadWindow struct {
