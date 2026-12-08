@@ -172,66 +172,30 @@ func runResumeWithClient(ctx context.Context, cmd *base.Command, args []string, 
 
 	lookback := time.Duration((*duration.Duration)(resumeFlags.Lookback).ToTimeDuration())
 	channelCutoff := computeCutoff(resumeFlags.SkipStaleChannels)
-	searchThreads := resumeFlags.SearchThread || resumeFlags.SearchThreadChangedOnly
-	var result latestResult
-	var searchChannels map[string]struct{}
-	var inferredStart time.Time
-	if searchThreads {
-		historySource, ok := src.(interface {
-			ResumeChannelHistory(context.Context) (map[string]time.Time, error)
-		})
-		if !ok {
-			base.SetExitStatus(base.SApplicationError)
-			return errors.New("archive does not support channel history resume")
-		}
-		var history map[string]time.Time
-		history, err = historySource.ResumeChannelHistory(ctx)
-		result, searchChannels, inferredStart = searchThreadChannels(history, lookback, channelCutoff, list)
-	} else {
-		threadCutoff := computeCutoff(resumeFlags.SkipStaleThreads)
-		result, err = latest(ctx, src, resumeFlags.IncludeThreads, resumeFlags.SkipCompleteThreads, lookback, threadCutoff, channelCutoff, list)
-	}
-	if err != nil {
-		base.SetExitStatus(base.SApplicationError)
-		return fmt.Errorf("error loading latest timestamps: %w", err)
-	}
-	decision := decideResume(result)
-	if searchThreads {
-		decision = decideSearchResume(result, resumeFlags.Refresh)
-	}
-	switch decision {
-	case resumeDecisionInvalidArchive:
-		base.SetExitStatus(base.SInvalidParameters)
-		if searchThreads {
-			return fmt.Errorf("archive %s has no ordinary channel history; specify a channel or a thread to resume", dir)
-		}
-		return fmt.Errorf("the archive does not contain any data: %s", dir)
-	case resumeDecisionNoop:
-		if searchThreads {
-			cfg.Log.InfoContext(ctx, "no channels or explicit threads to resume", "database", dir, "skipped_stale", result.skippedStale)
-		} else {
-			cfg.Log.InfoContext(ctx, "all resume entities were skipped by stale filters", "database", dir, "skipped", result.skippedStale)
-		}
-		return nil
-	}
-
-	var searchWindow searchThreadWindow
-	var baseline searchThreadBaseline
-	if len(searchChannels) > 0 {
-		start := structures.NVLTime(time.Time(cfg.Oldest), inferredStart)
-		searchWindow, err = newSearchThreadWindow(start, time.Time(cfg.Latest))
-		if err != nil {
-			base.SetExitStatus(base.SInvalidParameters)
+	var resumeList *structures.EntityList
+	var search *searchThreadResume
+	if resumeFlags.SearchThread || resumeFlags.SearchThreadChangedOnly {
+		search, err = prepareSearchThreadResume(ctx, src, dir, lookback, channelCutoff, list)
+		if err != nil || search == nil {
 			return err
 		}
-		if resumeFlags.SearchThreadChangedOnly {
-			var ok bool
-			baseline, ok = src.(searchThreadBaseline)
-			if !ok {
-				base.SetExitStatus(base.SApplicationError)
-				return errors.New("archive does not support thread message comparison")
-			}
+		resumeList = search.list
+	} else {
+		threadCutoff := computeCutoff(resumeFlags.SkipStaleThreads)
+		result, err := latest(ctx, src, resumeFlags.IncludeThreads, resumeFlags.SkipCompleteThreads, lookback, threadCutoff, channelCutoff, list)
+		if err != nil {
+			base.SetExitStatus(base.SApplicationError)
+			return fmt.Errorf("error loading latest timestamps: %w", err)
 		}
+		switch decideResume(result) {
+		case resumeDecisionInvalidArchive:
+			base.SetExitStatus(base.SInvalidParameters)
+			return fmt.Errorf("the archive does not contain any data: %s", dir)
+		case resumeDecisionNoop:
+			cfg.Log.InfoContext(ctx, "all resume entities were skipped by stale filters", "database", dir, "skipped", result.skippedStale)
+			return nil
+		}
+		resumeList = result.list
 	}
 
 	client, err := newClient(ctx)
@@ -253,17 +217,14 @@ func runResumeWithClient(ctx context.Context, cmd *base.Command, args []string, 
 
 	// Discovery must finish before DBController opens a new archive session.
 	var searchOpt stream.Option
-	if searchThreads {
-		if len(searchChannels) > 0 {
-			searchOpt, err = searchWindow.addThreads(ctx, stream.New(client, cfg.Limits), result.list, searchChannels, baseline)
-		} else {
-			err = ctx.Err()
-		}
+	if search != nil {
+		searchOpt, err = search.discover(ctx, client)
 		if err != nil {
 			base.SetExitStatus(base.SApplicationError)
 			return err
 		}
 	}
+	// closing off the sourcer, as we don't need it anymore.
 	if err := src.Close(); err != nil {
 		base.SetExitStatus(base.SApplicationError)
 		return fmt.Errorf("error closing source: %w", err)
@@ -324,7 +285,7 @@ func runResumeWithClient(ctx context.Context, cmd *base.Command, args []string, 
 		}
 	}()
 
-	if err := runArchiveAndCleanup(ctx, ctrl, result.list, wconn, dir, resumeFlags.Dedupe); err != nil {
+	if err := runArchiveAndCleanup(ctx, ctrl, resumeList, wconn, dir, resumeFlags.Dedupe); err != nil {
 		if errors.Is(err, errRunArchiveController) {
 			base.SetExitStatus(base.SApplicationError)
 		}
@@ -587,6 +548,64 @@ func (d *extDuration) String() string {
 
 func (d *extDuration) IsBoolFlag() bool {
 	return false
+}
+
+type searchThreadResume struct {
+	list     *structures.EntityList
+	channels map[string]struct{}
+	window   searchThreadWindow
+	baseline searchThreadBaseline
+}
+
+// prepareSearchThreadResume returns a nil plan when there is nothing to resume.
+func prepareSearchThreadResume(ctx context.Context, src source.Sourcer, dir string, lookback time.Duration, cutoff *time.Time, explicit *structures.EntityList) (*searchThreadResume, error) {
+	historySource, ok := src.(interface {
+		ResumeChannelHistory(context.Context) (map[string]time.Time, error)
+	})
+	if !ok {
+		base.SetExitStatus(base.SApplicationError)
+		return nil, errors.New("archive does not support channel history resume")
+	}
+	history, err := historySource.ResumeChannelHistory(ctx)
+	if err != nil {
+		base.SetExitStatus(base.SApplicationError)
+		return nil, fmt.Errorf("error loading latest timestamps: %w", err)
+	}
+	result, channels, inferredStart := searchThreadChannels(history, lookback, cutoff, explicit)
+	switch decideSearchResume(result, resumeFlags.Refresh) {
+	case resumeDecisionInvalidArchive:
+		base.SetExitStatus(base.SInvalidParameters)
+		return nil, fmt.Errorf("archive %s has no ordinary channel history; specify a channel or a thread to resume", dir)
+	case resumeDecisionNoop:
+		cfg.Log.InfoContext(ctx, "no channels or explicit threads to resume", "database", dir, "skipped_stale", result.skippedStale)
+		return nil, nil
+	}
+
+	search := &searchThreadResume{list: result.list, channels: channels}
+	if len(channels) == 0 {
+		return search, nil
+	}
+	start := structures.NVLTime(time.Time(cfg.Oldest), inferredStart)
+	search.window, err = newSearchThreadWindow(start, time.Time(cfg.Latest))
+	if err != nil {
+		base.SetExitStatus(base.SInvalidParameters)
+		return nil, err
+	}
+	if resumeFlags.SearchThreadChangedOnly {
+		search.baseline, ok = src.(searchThreadBaseline)
+		if !ok {
+			base.SetExitStatus(base.SApplicationError)
+			return nil, errors.New("archive does not support thread message comparison")
+		}
+	}
+	return search, nil
+}
+
+func (search *searchThreadResume) discover(ctx context.Context, cl client.Slack) (stream.Option, error) {
+	if len(search.channels) == 0 {
+		return nil, ctx.Err()
+	}
+	return search.window.addThreads(ctx, stream.New(cl, cfg.Limits), search.list, search.channels, search.baseline)
 }
 
 // Live Slack search trials, 2026-11-19.
