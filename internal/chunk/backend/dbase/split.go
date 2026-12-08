@@ -18,16 +18,19 @@ package dbase
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"iter"
 	"log/slog"
+	"slices"
 
 	"github.com/rusq/slackdump/v4/internal/chunk/backend/dbase/repository"
 
 	"github.com/rusq/slack"
 
 	"github.com/rusq/slackdump/v4/internal/chunk"
+	"github.com/rusq/slackdump/v4/internal/fasttime"
 )
 
 // InsertChunk inserts a chunk into the database.
@@ -102,7 +105,13 @@ func (e *ErrInvalidPayload) Error() string {
 // insertPayload calls relevant function to insert the chunk payload.
 func (d *DBP) insertPayload(ctx context.Context, tx repository.PrepareExtContext, dbchunkID int64, c *chunk.Chunk) (int, error) {
 	switch c.Type {
-	case chunk.CMessages, chunk.CThreadMessages, chunk.CCanvasMessages, chunk.CCanvasThreadMessages:
+	case chunk.CThreadMessages:
+		messages, err := preserveArchivedDeletedParent(ctx, tx, c.ChannelID, c.Messages)
+		if err != nil {
+			return 0, err
+		}
+		return d.insertMessages(ctx, tx, dbchunkID, c.ChannelID, messages)
+	case chunk.CMessages, chunk.CCanvasMessages, chunk.CCanvasThreadMessages:
 		return d.insertMessages(ctx, tx, dbchunkID, c.ChannelID, c.Messages)
 	case chunk.CFiles:
 		return d.insertFiles(ctx, tx, dbchunkID, c.ChannelID, c.ThreadTS, c.Parent.Timestamp, c.Files)
@@ -126,6 +135,47 @@ func (d *DBP) insertPayload(ctx context.Context, tx repository.PrepareExtContext
 	default:
 		return 0, fmt.Errorf("insertpayload: unknown chunk type %v", c.Type)
 	}
+}
+
+func preserveArchivedDeletedParent(ctx context.Context, tx repository.PrepareExtContext, channelID string, messages []slack.Message) ([]slack.Message, error) {
+	if len(messages) == 0 {
+		return messages, nil
+	}
+	parent := messages[0]
+	if parent.SubType != slack.MsgSubTypeMessageDeleted || parent.Timestamp != parent.ThreadTimestamp ||
+		parent.Timestamp != parent.DeletedTimestamp || parent.Text != "" {
+		return messages, nil
+	}
+
+	// A search reply can identify the deleted thread without supplying its
+	// parent. Carry forward any archived parent so the tombstone retains it.
+	id, err := fasttime.TS2int(parent.Timestamp)
+	if err != nil {
+		return nil, err
+	}
+	var row repository.DBMessage
+	const stmt = `
+SELECT M.DATA FROM MESSAGE M INDEXED BY MESSAGE_DEDUPE_IDX
+JOIN CHUNK C ON C.ID = M.CHUNK_ID
+WHERE M.CHANNEL_ID = ? AND M.ID = ? AND C.TYPE_ID IN (0, 1)
+ORDER BY M.CHUNK_ID DESC LIMIT 1`
+	if err := tx.QueryRowxContext(ctx, stmt, channelID, id).Scan(&row.Data); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return messages, nil
+		}
+		return nil, fmt.Errorf("load archived deleted parent: %w", err)
+	}
+	archived, err := row.Val()
+	if err != nil {
+		return nil, fmt.Errorf("decode archived deleted parent: %w", err)
+	}
+	archived.SubType, archived.DeletedTimestamp = parent.SubType, parent.DeletedTimestamp
+	archived.ThreadTimestamp = parent.ThreadTimestamp
+	archived.ReplyCount = max(archived.ReplyCount, parent.ReplyCount)
+	archived.LatestReply = max(archived.LatestReply, parent.LatestReply)
+	messages = slices.Clone(messages)
+	messages[0] = archived
+	return messages, nil
 }
 
 func (*DBP) insertMessages(ctx context.Context, tx repository.PrepareExtContext, dbchunkID int64, channelID string, mm []slack.Message) (int, error) {

@@ -1028,6 +1028,109 @@ WHERE C.SESSION_ID = 2 AND C.TYPE_ID = ? AND C.CHANNEL_ID = 'COWNER' AND C.FINAL
 		assert.NotContains(t, types, int(chunk.CSearchMessages))
 	})
 
+	t.Run("2018 thread found by search is unavailable from replies", func(t *testing.T) {
+		configureSearchResume(t)
+		const unavailable = "1527805359.000200"
+		const archivedParent = "1527805360.000200"
+		const archivedReply = "1794628800.000012"
+		var logs bytes.Buffer
+		logger := slog.Default()
+		slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
+		t.Cleanup(func() { slog.SetDefault(logger) })
+		hit := searchHit("COWNER", unavailable, reply)
+		hit.Text, hit.User, hit.Username = "example search match text", "UTEST", "example-user"
+		secondHit := searchHit("COWNER", unavailable, known)
+		secondHit.Text = "another search match"
+		archivedHit := searchHit("COWNER", archivedParent, archivedReply)
+		archivedHit.Text = "search reply to archived parent"
+		root := testSlackMessage(parent, parent, "available parent", "")
+		recoveredReply := testSlackMessage(reply2, parent, "available reply", "")
+		prior := testSlackMessage(archivedParent, "", "original parent from channel history", "")
+		dir, conn := testArchive(t, chunk.Chunk{Type: chunk.CMessages, ChannelID: "COWNER", IsLast: true, Messages: []slack.Message{prior}})
+		var missingFetches atomic.Int32
+		api := testResumeClient(func(method string, args url.Values) (jsonObject, error) {
+			switch method {
+			case "search.messages":
+				return searchPage("", 5, hit, secondHit, secondHit, archivedHit, searchHit("COWNER", parent, reply2)), nil
+			case "conversations.history":
+				return historyPage(""), nil
+			case "conversations.info":
+				channel := structures.ChannelFromID(args.Get("channel"))
+				channel.Name = "general"
+				return jsonObject{"ok": true, "channel": channel}, nil
+			case "conversations.replies":
+				switch args.Get("ts") {
+				case unavailable, archivedParent:
+					missingFetches.Add(1)
+					assert.Empty(t, args.Get("cursor"))
+					return jsonObject{"ok": false, "error": "thread_not_found"}, nil
+				case parent:
+					return historyPage("", root, recoveredReply), nil
+				default:
+					return nil, fmt.Errorf("unexpected replies timestamp %q", args.Get("ts"))
+				}
+			default:
+				return commonResumeMethod(method, args), nil
+			}
+		})
+		require.NoError(t, runResumeWithClient(t.Context(), CmdResume, []string{dir}, testResumeStarter(api)))
+		assert.Equal(t, int32(2), missingFetches.Load())
+		const warning = `"msg":"message or thread not found (usually deleted)"`
+		const finding = `"msg":"saved deleted message from thread search"`
+		assert.Equal(t, 2, strings.Count(logs.String(), warning))
+		assert.Equal(t, 3, strings.Count(logs.String(), finding))
+		for line := range strings.Lines(logs.String()) {
+			switch {
+			case strings.Contains(line, warning):
+				assert.Contains(t, line, `"level":"WARN"`)
+				assert.NotContains(t, line, `"search_hit_text"`)
+			case strings.Contains(line, finding):
+				assert.Contains(t, line, `"level":"INFO"`)
+				assert.Contains(t, line, `"channel_name":"general"`)
+				assert.Contains(t, line, `"search_hit_date"`)
+				assert.Contains(t, line, `"search_hit_text"`)
+			}
+		}
+		assert.Contains(t, logs.String(), `"channel_id":"COWNER"`)
+		assert.Contains(t, logs.String(), `"channel_name":"general"`)
+		assert.Contains(t, logs.String(), `"thread_date":"2018-05-31 22:22:39 UTC"`)
+		assert.Contains(t, logs.String(), `"search_hit_date":"2026-11-14 04:00:00 UTC"`)
+		assert.Contains(t, logs.String(), `"search_hit_username":"example-user"`)
+		assert.Contains(t, logs.String(), `"search_hit_user_id":"UTEST"`)
+		assert.Contains(t, logs.String(), `"search_hit_permalink":"`+hit.Permalink+`"`)
+		assert.Contains(t, logs.String(), `"search_hit_text":"`+hit.Text+`"`)
+		assert.Equal(t, []bool{true, true}, sessionFinishes(t, conn))
+		var stored [][]byte
+		require.NoError(t, conn.Select(&stored, `
+SELECT M.DATA FROM MESSAGE M JOIN CHUNK C ON C.ID = M.CHUNK_ID
+WHERE C.SESSION_ID = 2 AND C.TYPE_ID = ? ORDER BY M.ID`, chunk.CThreadMessages))
+		messages := make(map[string]slack.Message)
+		for _, data := range stored {
+			var msg slack.Message
+			require.NoError(t, json.Unmarshal(data, &msg))
+			messages[msg.Timestamp] = msg
+		}
+		require.Len(t, stored, 7)
+		for ts, threadTS := range map[string]string{
+			unavailable: unavailable, archivedParent: archivedParent,
+			known: unavailable, reply: unavailable, archivedReply: archivedParent,
+		} {
+			msg := messages[ts]
+			assert.Equal(t, threadTS, msg.ThreadTimestamp, ts)
+			assert.Equal(t, slack.MsgSubTypeMessageDeleted, msg.SubType, ts)
+			assert.Equal(t, ts, msg.DeletedTimestamp)
+		}
+		assert.Empty(t, messages[unavailable].Text)
+		assert.Equal(t, 2, messages[unavailable].ReplyCount)
+		assert.Equal(t, prior.Text, messages[archivedParent].Text)
+		assert.Equal(t, hit.Text, messages[reply].Text)
+		assert.Equal(t, hit.Permalink, messages[reply].Permalink)
+		assert.Equal(t, secondHit.Text, messages[known].Text)
+		assert.Equal(t, archivedHit.Text, messages[archivedReply].Text)
+		assert.Equal(t, recoveredReply.Text, messages[reply2].Text)
+		assert.Empty(t, messages[reply2].SubType)
+	})
+
 	t.Run("second search child failure happens before archive session", func(t *testing.T) {
 		configureSearchResume(t)
 		dir, conn := testArchive(t, chunk.Chunk{Type: chunk.CMessages, ChannelID: "COWNER", IsLast: true})
@@ -1065,7 +1168,6 @@ WHERE C.SESSION_ID = 2 AND C.TYPE_ID = ? AND C.CHANNEL_ID = 'COWNER' AND C.FINAL
 		handler func(url.Values) jsonObject
 		want    string
 	}{
-		{"thread not found", func(url.Values) jsonObject { return jsonObject{"ok": false, "error": "thread_not_found"} }, "thread_not_found"},
 		{"channel not found", func(url.Values) jsonObject { return jsonObject{"ok": false, "error": "channel_not_found"} }, "channel_not_found"},
 		{"not in channel", func(url.Values) jsonObject { return jsonObject{"ok": false, "error": "not_in_channel"} }, "not_in_channel"},
 		{"wrong parent", func(url.Values) jsonObject {
@@ -1149,7 +1251,7 @@ WHERE C.SESSION_ID = 2 AND C.TYPE_ID = ? AND C.CHANNEL_ID = 'COWNER' AND C.FINAL
 				}
 				select {
 				case <-nextHistoryPage:
-					return jsonObject{"ok": false, "error": "thread_not_found"}, nil
+					return jsonObject{"ok": false, "error": "channel_not_found"}, nil
 				case <-ctx.Done():
 					return nil, ctx.Err()
 				}
@@ -1160,7 +1262,7 @@ WHERE C.SESSION_ID = 2 AND C.TYPE_ID = ? AND C.CHANNEL_ID = 'COWNER' AND C.FINAL
 		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 		defer cancel()
 		err := runResumeWithClient(ctx, CmdResume, []string{dir}, testResumeStarter(api))
-		require.ErrorContains(t, err, "thread_not_found")
+		require.ErrorContains(t, err, "channel_not_found")
 		assert.Equal(t, []bool{true, false}, sessionFinishes(t, conn))
 		var written []string
 		require.NoError(t, conn.Select(&written, "SELECT DISTINCT TXT FROM MESSAGE ORDER BY TXT"))

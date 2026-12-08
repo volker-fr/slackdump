@@ -50,7 +50,7 @@ type Stream struct {
 	skipCanvasThread        func(ctx context.Context, channelID, threadTS string, replyCount int) bool
 	includeOlderCanvasRoots bool
 	searchHistoryChannels   map[string]struct{}
-	searchThreadRoots       map[structures.SlackLink]struct{}
+	searchThreadRoots       map[structures.SlackLink][]SearchThreadHit
 }
 
 // ResultType helps to identify the type of the result, so that the callback
@@ -214,7 +214,28 @@ func OptIncludeOlderCanvasRoots() Option {
 func OptSearchThreadResume(channels map[string]struct{}, roots map[structures.SlackLink]struct{}) Option {
 	return func(cs *Stream) {
 		cs.searchHistoryChannels = maps.Clone(channels)
-		cs.searchThreadRoots = maps.Clone(roots)
+		cs.searchThreadRoots = make(map[structures.SlackLink][]SearchThreadHit, len(roots))
+		for root := range roots {
+			cs.searchThreadRoots[root] = nil
+		}
+	}
+}
+
+// SearchThreadHit identifies the search match that led to a thread root.
+type SearchThreadHit struct {
+	Time      time.Time
+	Permalink string
+	Text      string
+	UserID    string
+	Username  string
+}
+
+// OptSearchThreadResumeWithHits configures search resume and attaches a
+// search matches to use when the replies API cannot resolve a thread.
+func OptSearchThreadResumeWithHits(channels map[string]struct{}, hits map[structures.SlackLink][]SearchThreadHit) Option {
+	return func(cs *Stream) {
+		cs.searchHistoryChannels = maps.Clone(channels)
+		cs.searchThreadRoots = maps.Clone(hits)
 	}
 }
 

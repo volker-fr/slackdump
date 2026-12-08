@@ -689,9 +689,9 @@ func (w searchThreadWindow) addThreads(ctx context.Context, s *stream.Stream, li
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	roots := make(map[structures.SlackLink]struct{})
+	roots := make(map[structures.SlackLink][]stream.SearchThreadHit)
 	if len(channels) == 0 {
-		return stream.OptSearchThreadResume(channels, roots), nil
+		return stream.OptSearchThreadResumeWithHits(channels, roots), nil
 	}
 
 	// Remember explicit roots and exclusions, including timestamp spellings
@@ -708,6 +708,10 @@ func (w searchThreadWindow) addThreads(ctx context.Context, s *stream.Stream, li
 		explicit[channel+structures.LinkSep+ts] = struct{}{}
 	}
 
+	type discoveredThread struct {
+		parentTime time.Time
+		hits       []stream.SearchThreadHit
+	}
 	var items []structures.EntityItem
 	skippedMalformed := 0
 	const (
@@ -727,7 +731,7 @@ func (w searchThreadWindow) addThreads(ctx context.Context, s *stream.Stream, li
 			endDay.AddDate(0, 0, 2).Format(time.DateOnly))
 		pages, rawMatches, total, reportedPages := 0, 0, 0, 0
 		cursors := map[string]struct{}{"*": {}}
-		pending := make(map[structures.SlackLink]time.Time)
+		pending := make(map[structures.SlackLink]discoveredThread)
 		malformed := 0
 		err := s.SearchMessagePages(ctx, query, func(cursor string, page *slack.SearchMessages) error {
 			if err := ctx.Err(); err != nil {
@@ -776,13 +780,9 @@ func (w searchThreadWindow) addThreads(ctx context.Context, s *stream.Stream, li
 				if _, exists := explicit[root.String()]; exists {
 					continue
 				}
-				if _, exists := roots[root]; exists {
-					continue
-				}
-				if _, exists := pending[root]; exists {
-					continue
-				}
-				if baseline != nil {
+				_, knownRoot := roots[root]
+				discovered, pendingRoot := pending[root]
+				if baseline != nil && !knownRoot && !pendingRoot {
 					archived, err := baseline.ResumeThreadMessage(ctx, root.Channel, parentTS.UnixMicro(), hitTS.UnixMicro())
 					if err != nil {
 						return fmt.Errorf("look up archived thread %s message %s: %w", root, hit.Timestamp, err)
@@ -791,7 +791,12 @@ func (w searchThreadWindow) addThreads(ctx context.Context, s *stream.Stream, li
 						continue
 					}
 				}
-				pending[root] = parentTS
+				discovered.parentTime = parentTS
+				discovered.hits = append(discovered.hits, stream.SearchThreadHit{
+					Time: hitTS, Permalink: hit.Permalink, Text: hit.Text,
+					UserID: hit.User, Username: hit.Username,
+				})
+				pending[root] = discovered
 			}
 			if page.NextCursor == "" && rawMatches < total {
 				// The reason is unclear. Slack might still count a deleted message in its search cache.
@@ -819,16 +824,20 @@ func (w searchThreadWindow) addThreads(ctx context.Context, s *stream.Stream, li
 		if err != nil {
 			return fmt.Errorf("thread search [%s, %s): %w", from.Format(time.RFC3339Nano), to.Format(time.RFC3339Nano), err)
 		}
-		for root, parentTS := range pending {
-			roots[root] = struct{}{}
-			items = append(items, structures.EntityItem{
-				Id: root.String(), Include: true,
-				Oldest: parentTS.Add(-time.Microsecond), Latest: w.to,
-			})
+		newRoots := 0
+		for root, discovered := range pending {
+			if _, exists := roots[root]; !exists {
+				newRoots++
+				items = append(items, structures.EntityItem{
+					Id: root.String(), Include: true,
+					Oldest: discovered.parentTime.Add(-time.Microsecond), Latest: w.to,
+				})
+			}
+			roots[root] = append(roots[root], discovered.hits...)
 		}
 		skippedMalformed += malformed
 		cfg.Log.InfoContext(ctx, "thread search window complete", "from", from, "to", to,
-			"pages", pages, "total", total, "raw_matches", rawMatches, "new_roots", len(pending))
+			"pages", pages, "total", total, "raw_matches", rawMatches, "new_roots", newRoots)
 		return nil
 	}
 	if err := search(w.from, w.to); err != nil {
@@ -841,7 +850,7 @@ func (w searchThreadWindow) addThreads(ctx context.Context, s *stream.Stream, li
 		"roots", len(roots), "skipped_malformed", skippedMalformed)
 
 	list.Overlay(structures.NewEntityListFromItems(items...))
-	return stream.OptSearchThreadResume(channels, roots), nil
+	return stream.OptSearchThreadResumeWithHits(channels, roots), nil
 }
 
 var slackThreadContentOptions = cmp.Options{

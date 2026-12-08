@@ -1120,6 +1120,33 @@ func TestSource_ResumeThreadMessage(t *testing.T) {
 		assert.Nil(t, got)
 	})
 
+	t.Run("deleted search copy permits a later canonical fetch", func(t *testing.T) {
+		conn := testDB(t)
+		src := &Source{conn: conn}
+		fallback := newSession(t, conn)
+		parent := msg(parentTS, parentTS, "")
+		reply := msg(replyTS, parentTS, "recovered from search")
+		for _, message := range []slack.Message{parent, reply} {
+			message.SubType, message.DeletedTimestamp = slack.MsgSubTypeMessageDeleted, message.Timestamp
+			insert(t, fallback, chunk.CThreadMessages, "COWNER", true, message)
+		}
+		require.NoError(t, fallback.Finish())
+		for _, messageID := range []int64{parentID, replyID} {
+			got, err := src.ResumeThreadMessage(t.Context(), "COWNER", parentID, messageID)
+			require.NoError(t, err)
+			assert.Nil(t, got)
+		}
+
+		canonical := newSession(t, conn)
+		insert(t, canonical, chunk.CThreadMessages, "COWNER", true, msg(parentTS, parentTS, "canonical parent"))
+		insert(t, canonical, chunk.CThreadMessages, "COWNER", true, msg(replyTS, parentTS, "canonical reply"))
+		require.NoError(t, canonical.Finish())
+		got, err := src.ResumeThreadMessage(t.Context(), "COWNER", parentID, replyID)
+		require.NoError(t, err)
+		require.NotNil(t, got)
+		assert.Equal(t, "canonical reply", got.Text)
+	})
+
 	t.Run("parent requires reply evidence from the same fetch class", func(t *testing.T) {
 		conn := testDB(t)
 		src := &Source{conn: conn}

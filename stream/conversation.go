@@ -16,6 +16,7 @@
 package stream
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -380,6 +381,7 @@ func (cs *Stream) paginateThread(ctx context.Context, spec threadFetchSpec, call
 	lg.DebugContext(ctx, "- getting thread")
 
 	var cursor string
+	firstPage := true
 	var seen map[string]struct{}
 	if spec.strict {
 		seen = make(map[string]struct{})
@@ -413,8 +415,15 @@ func (cs *Stream) paginateThread(ctx context.Context, spec threadFetchSpec, call
 			}
 			return apiErr
 		}, network.RetryReadOnly); err != nil {
+			// In a verified May 2018 case Slack search returned a reply,
+			// conversations.replies returned thread_not_found, and opening
+			// the search result in Slack showed "This message was deleted".
+			if spec.strict && firstPage && errors.Is(err, errThreadNotFound) {
+				return cs.saveDeletedSearchThread(ctx, spec, err, callback)
+			}
 			return newAPIError("conversations.replies", err)
 		}
+		firstPage = false
 
 		if spec.strict {
 			if hasmore && nextCursor == "" {
@@ -447,6 +456,83 @@ func (cs *Stream) paginateThread(ctx context.Context, spec threadFetchSpec, call
 			break
 		}
 		cursor = nextCursor
+	}
+	return nil
+}
+
+func deletedSearchThreadPage(spec threadFetchSpec, hits []SearchThreadHit) []slack.Message {
+	parent := slack.Message{Msg: slack.Msg{
+		Type: "message", SubType: slack.MsgSubTypeMessageDeleted,
+		Channel: spec.channelID, Timestamp: spec.threadTS,
+		ThreadTimestamp: spec.threadTS, DeletedTimestamp: spec.threadTS,
+	}}
+	page := make([]slack.Message, 1, len(hits)+1)
+	page[0] = parent
+	seen := make(map[string]struct{}, len(hits))
+	for _, hit := range hits {
+		ts := structures.FormatSlackTS(hit.Time)
+		if _, exists := seen[ts]; exists {
+			continue
+		}
+		seen[ts] = struct{}{}
+
+		msg := parent
+		msg.Timestamp, msg.DeletedTimestamp = ts, ts
+		msg.Text, msg.Permalink = hit.Text, hit.Permalink
+		msg.User, msg.Username = hit.UserID, hit.Username
+		if ts == spec.threadTS {
+			page[0] = msg
+		} else {
+			page = append(page, msg)
+		}
+	}
+	slices.SortFunc(page[1:], func(a, b slack.Message) int { return cmp.Compare(a.Timestamp, b.Timestamp) })
+	page[0].ReplyCount = len(page) - 1
+	if len(page) > 1 {
+		page[0].LatestReply = page[len(page)-1].Timestamp
+	}
+	return page
+}
+
+func (cs *Stream) saveDeletedSearchThread(ctx context.Context, spec threadFetchSpec, apiErr error, save func([]slack.Message, bool) (bool, error)) error {
+	const dateFormat = "2006-01-02 15:04:05 MST"
+	lg := slog.With("channel_id", spec.channelID, "thread_ts", spec.threadTS)
+	if channel := cs.chanCache.get(spec.channelID); channel != nil && channel.Name != "" {
+		lg = lg.With("channel_name", channel.Name)
+	}
+	if date, err := structures.ParseCanonicalSlackTS(spec.threadTS); err == nil {
+		lg = lg.With("thread_date", date.Format(dateFormat))
+	}
+	lg.WarnContext(ctx, "message or thread not found (usually deleted)", "error", apiErr)
+
+	hits := cs.searchThreadRoots[structures.SlackLink{Channel: spec.channelID, ThreadTS: spec.threadTS}]
+	if len(hits) == 0 {
+		return nil
+	}
+	page := deletedSearchThreadPage(spec, hits)
+	if _, err := save(page, true); err != nil {
+		return err
+	}
+
+	for _, msg := range page {
+		if msg.Permalink == "" {
+			continue
+		}
+		date, _ := structures.ParseCanonicalSlackTS(msg.Timestamp)
+		attrs := []slog.Attr{
+			slog.String("search_hit_text", msg.Text),
+			slog.String("search_hit_date", date.Format(dateFormat)),
+		}
+		if msg.Username != "" {
+			attrs = append(attrs, slog.String("search_hit_username", msg.Username))
+		}
+		if msg.User != "" {
+			attrs = append(attrs, slog.String("search_hit_user_id", msg.User))
+		}
+		attrs = append(attrs, slog.String("search_hit_permalink", msg.Permalink))
+		// Keep the full search text at INFO to verify what was saved from
+		// search. We may move it to DEBUG if it proves too noisy.
+		lg.LogAttrs(ctx, slog.LevelInfo, "saved deleted message from thread search", attrs...)
 	}
 	return nil
 }

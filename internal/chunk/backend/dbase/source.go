@@ -525,6 +525,10 @@ LIMIT 1`
 	if err != nil {
 		return nil, err
 	}
+	// A search-derived deletion copy must not prevent a later replies fetch.
+	if msg.SubType == slack.MsgSubTypeMessageDeleted && msg.DeletedTimestamp == msg.Timestamp {
+		return nil, nil
+	}
 	if messageID == parentID && msg.Type == "" {
 		return nil, nil
 	}
