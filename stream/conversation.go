@@ -16,6 +16,7 @@
 package stream
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -129,7 +130,8 @@ func (cs *Stream) Conversations(ctx context.Context, proc processor.Conversation
 		}
 		if err := res.Err; err != nil {
 			trace.Logf(ctx, "error", "type: %s, chan_id: %s, thread_ts: %s, error: %s", res.Type, res.ChannelID, res.ThreadTS, err.Error())
-			if (errors.Is(err, errChanNotFound) || errors.Is(err, errNotInChannel)) && !cs.failChnlNotFnd {
+			strict := res.Type == RTThread && cs.isSearchThread(res.ChannelID, res.ThreadTS)
+			if !strict && !cs.failChnlNotFnd && (errors.Is(err, errChanNotFound) || errors.Is(err, errNotInChannel)) {
 				slog.WarnContext(ctx, "channel not found or user not in channel, skipping", "channel_id", res.ChannelID)
 				continue
 			}
@@ -266,6 +268,7 @@ type threadFetchSpec struct {
 	threadTS  string
 	oldest    time.Time
 	latest    time.Time
+	strict    bool
 }
 
 type ordinaryThreadRequest struct {
@@ -378,6 +381,11 @@ func (cs *Stream) paginateThread(ctx context.Context, spec threadFetchSpec, call
 	lg.DebugContext(ctx, "- getting thread")
 
 	var cursor string
+	firstPage := true
+	var seen map[string]struct{}
+	if spec.strict {
+		seen = make(map[string]struct{})
+	}
 	for {
 		var (
 			msgs       []slack.Message
@@ -395,7 +403,7 @@ func (cs *Stream) paginateThread(ctx context.Context, spec threadFetchSpec, call
 				Latest:    structures.FormatSlackTS(structures.NVLTime(spec.latest, cs.latest)),
 				Inclusive: cs.inclusive,
 			})
-			if apiErr == nil && len(msgs) == 0 {
+			if apiErr == nil && len(msgs) == 0 && !spec.strict {
 				lg.DebugContext(ctx, "  - no messages returned by the API, requesting a retry")
 				// no messages returned by the API, but no error either, let's ask
 				// nicely to retry, maybe Slack is having a bad day.
@@ -407,7 +415,31 @@ func (cs *Stream) paginateThread(ctx context.Context, spec threadFetchSpec, call
 			}
 			return apiErr
 		}, network.RetryReadOnly); err != nil {
+			// In a verified May 2018 case Slack search returned a reply,
+			// conversations.replies returned thread_not_found, and opening
+			// the search result in Slack showed "This message was deleted".
+			if spec.strict && firstPage && errors.Is(err, errThreadNotFound) {
+				return cs.saveDeletedSearchThread(ctx, spec, err, callback)
+			}
 			return newAPIError("conversations.replies", err)
+		}
+		firstPage = false
+
+		if spec.strict {
+			if hasmore && nextCursor == "" {
+				return newAPIError("conversations.replies", errors.New("more replies reported without a next cursor"))
+			}
+			if _, exists := seen[nextCursor]; exists {
+				return newAPIError("conversations.replies", errors.New("repeated replies cursor"))
+			}
+			if nextCursor != "" {
+				seen[nextCursor] = struct{}{}
+				hasmore = true
+				if len(msgs) == 0 {
+					cursor = nextCursor
+					continue
+				}
+			}
 		}
 
 		r := trace.StartRegion(ctx, "thread_callback")
@@ -424,6 +456,84 @@ func (cs *Stream) paginateThread(ctx context.Context, spec threadFetchSpec, call
 			break
 		}
 		cursor = nextCursor
+	}
+	return nil
+}
+
+func deletedSearchThreadPage(spec threadFetchSpec, hits []SearchThreadHit) []slack.Message {
+	parent := slack.Message{Msg: slack.Msg{
+		Type: "message", SubType: slack.MsgSubTypeMessageDeleted,
+		Channel: spec.channelID, Timestamp: spec.threadTS,
+		ThreadTimestamp: spec.threadTS, DeletedTimestamp: spec.threadTS,
+	}}
+	page := make([]slack.Message, 1, len(hits)+1)
+	page[0] = parent
+	seen := make(map[string]struct{}, len(hits))
+	for _, hit := range hits {
+		ts := structures.FormatSlackTS(hit.Time)
+		if _, exists := seen[ts]; exists {
+			continue
+		}
+		seen[ts] = struct{}{}
+
+		msg := parent
+		msg.Timestamp, msg.DeletedTimestamp = ts, ts
+		msg.Text, msg.Permalink = hit.Text, hit.Permalink
+		msg.User, msg.Username = hit.UserID, hit.Username
+		msg.Blocks, msg.Attachments = hit.Blocks, hit.Attachments
+		if ts == spec.threadTS {
+			page[0] = msg
+		} else {
+			page = append(page, msg)
+		}
+	}
+	slices.SortFunc(page[1:], func(a, b slack.Message) int { return cmp.Compare(a.Timestamp, b.Timestamp) })
+	page[0].ReplyCount = len(page) - 1
+	if len(page) > 1 {
+		page[0].LatestReply = page[len(page)-1].Timestamp
+	}
+	return page
+}
+
+func (cs *Stream) saveDeletedSearchThread(ctx context.Context, spec threadFetchSpec, apiErr error, save func([]slack.Message, bool) (bool, error)) error {
+	const dateFormat = "2006-01-02 15:04:05 MST"
+	lg := slog.With("channel_id", spec.channelID, "thread_ts", spec.threadTS)
+	if channel := cs.chanCache.get(spec.channelID); channel != nil && channel.Name != "" {
+		lg = lg.With("channel_name", channel.Name)
+	}
+	if date, err := structures.ParseCanonicalSlackTS(spec.threadTS); err == nil {
+		lg = lg.With("thread_date", date.Format(dateFormat))
+	}
+	lg.WarnContext(ctx, "message or thread not found (usually deleted)", "error", apiErr)
+
+	hits := cs.searchThreadRoots[structures.SlackLink{Channel: spec.channelID, ThreadTS: spec.threadTS}]
+	if len(hits) == 0 {
+		return nil
+	}
+	page := deletedSearchThreadPage(spec, hits)
+	if _, err := save(page, true); err != nil {
+		return err
+	}
+
+	for _, msg := range page {
+		if msg.Permalink == "" {
+			continue
+		}
+		date, _ := structures.ParseCanonicalSlackTS(msg.Timestamp)
+		attrs := []slog.Attr{
+			slog.String("search_hit_text", msg.Text),
+			slog.String("search_hit_date", date.Format(dateFormat)),
+		}
+		if msg.Username != "" {
+			attrs = append(attrs, slog.String("search_hit_username", msg.Username))
+		}
+		if msg.User != "" {
+			attrs = append(attrs, slog.String("search_hit_user_id", msg.User))
+		}
+		attrs = append(attrs, slog.String("search_hit_permalink", msg.Permalink))
+		// Keep the full search text at INFO to verify what was saved from
+		// search. We may move it to DEBUG if it proves too noisy.
+		lg.LogAttrs(ctx, slog.LevelInfo, "saved deleted message from thread search", attrs...)
 	}
 	return nil
 }
@@ -451,13 +561,14 @@ func parentOnlyThreadMessages(spec threadFetchSpec, parent *slack.Message) []sla
 // error if any.
 func (cs *Stream) procChanMsg(ctx context.Context, proc processor.Conversations, threadC chan<- ordinaryThreadRequest, channel *slack.Channel, isLast bool, mm []slack.Message) (int, error) {
 	trs := make([]ordinaryThreadRequest, 0, len(mm))
+	_, searchHistory := cs.searchHistoryChannels[channel.ID]
 	for i := range mm {
 		// collecting threads to get their count.  But we don't start
 		// processing them yet, before we send the messages with the number of
 		// "expected" threads to processor, to ensure that processor will
 		// start processing the channel and will have the initial reference
 		// count, if it needs it.
-		if mm[i].ThreadTimestamp != "" && mm[i].SubType != structures.SubTypeThreadBroadcast && mm[i].LatestReply != structures.LatestReplyNoReplies {
+		if !searchHistory && mm[i].ThreadTimestamp != "" && mm[i].SubType != structures.SubTypeThreadBroadcast && mm[i].LatestReply != structures.LatestReplyNoReplies {
 			if cs.skipThread != nil && cs.skipThread(ctx, channel.ID, mm[i].ThreadTimestamp, mm[i].ReplyCount) {
 				slog.DebugContext(ctx, "skipping complete thread", "channel_id", channel.ID, "thread_ts", mm[i].ThreadTimestamp, "reply_count", mm[i].ReplyCount)
 			} else {
@@ -469,7 +580,7 @@ func (cs *Stream) procChanMsg(ctx context.Context, proc processor.Conversations,
 				})
 			}
 		}
-		if err := procFiles(ctx, proc, channel, mm[i]); err != nil {
+		if err := cs.procMessageFiles(ctx, proc, channel, mm[i]); err != nil {
 			return len(trs), err
 		}
 	}
@@ -509,6 +620,25 @@ func procThreadMsg(ctx context.Context, proc processor.Conversations, channel *s
 		return fmt.Errorf("failed to process thread message id=%s, thread_ts=%s: %w", parent.Timestamp, threadTS, err)
 	}
 	return nil
+}
+
+// The history and thread workers can see the same search parent concurrently.
+// Process each of its files once, even if only one response includes it.
+func (cs *Stream) procMessageFiles(ctx context.Context, proc processor.Filer, channel *slack.Channel, msg slack.Message) error {
+	if len(msg.Files) == 0 || !cs.isSearchThread(channel.ID, msg.Timestamp) {
+		return procFiles(ctx, proc, channel, msg)
+	}
+	var files []slack.File
+	for _, file := range msg.Files {
+		key := struct{ channel, ts, id string }{channel.ID, msg.Timestamp, file.ID}
+		if _, seen := cs.searchParentFiles.LoadOrStore(key, struct{}{}); !seen {
+			files = append(files, file)
+		}
+	}
+	if len(files) == 0 {
+		return nil
+	}
+	return proc.Files(ctx, channel, msg, files)
 }
 
 // procFiles processes the files in slice of Messages msgs.

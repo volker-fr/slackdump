@@ -17,17 +17,21 @@ package dbase
 
 import (
 	"bytes"
+	"cmp"
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"iter"
 	"log/slog"
+	"slices"
 
 	"github.com/rusq/slackdump/v4/internal/chunk/backend/dbase/repository"
 
 	"github.com/rusq/slack"
 
 	"github.com/rusq/slackdump/v4/internal/chunk"
+	"github.com/rusq/slackdump/v4/internal/fasttime"
 )
 
 // InsertChunk inserts a chunk into the database.
@@ -102,7 +106,13 @@ func (e *ErrInvalidPayload) Error() string {
 // insertPayload calls relevant function to insert the chunk payload.
 func (d *DBP) insertPayload(ctx context.Context, tx repository.PrepareExtContext, dbchunkID int64, c *chunk.Chunk) (int, error) {
 	switch c.Type {
-	case chunk.CMessages, chunk.CThreadMessages, chunk.CCanvasMessages, chunk.CCanvasThreadMessages:
+	case chunk.CThreadMessages:
+		messages, err := preserveArchivedDeletedMessages(ctx, tx, c.ChannelID, c.Messages)
+		if err != nil {
+			return 0, err
+		}
+		return d.insertMessages(ctx, tx, dbchunkID, c.ChannelID, messages)
+	case chunk.CMessages, chunk.CCanvasMessages, chunk.CCanvasThreadMessages:
 		return d.insertMessages(ctx, tx, dbchunkID, c.ChannelID, c.Messages)
 	case chunk.CFiles:
 		return d.insertFiles(ctx, tx, dbchunkID, c.ChannelID, c.ThreadTS, c.Parent.Timestamp, c.Files)
@@ -126,6 +136,71 @@ func (d *DBP) insertPayload(ctx context.Context, tx repository.PrepareExtContext
 	default:
 		return 0, fmt.Errorf("insertpayload: unknown chunk type %v", c.Type)
 	}
+}
+
+func preserveArchivedDeletedMessages(ctx context.Context, tx repository.PrepareExtContext, channelID string, messages []slack.Message) ([]slack.Message, error) {
+	if len(messages) == 0 {
+		return messages, nil
+	}
+	parent := messages[0]
+	if parent.SubType != slack.MsgSubTypeMessageDeleted || parent.Timestamp != parent.ThreadTimestamp ||
+		parent.Timestamp != parent.DeletedTimestamp {
+		return messages, nil
+	}
+
+	// A synthetic page may become the only surviving copy after message-key
+	// dedupe. Keep the archived payload and fill gaps from the search hit.
+	messages = slices.Clone(messages)
+	for i, hit := range messages {
+		if hit.SubType != slack.MsgSubTypeMessageDeleted || hit.Timestamp != hit.DeletedTimestamp || hit.ThreadTimestamp != parent.Timestamp {
+			continue
+		}
+		id, err := fasttime.TS2int(hit.Timestamp)
+		if err != nil {
+			return nil, err
+		}
+		var row repository.DBMessage
+		// Direct links can leave a type-less placeholder, and older search
+		// runs may have written a partial tombstone over a complete message.
+		const stmt = `
+SELECT M.DATA FROM MESSAGE M INDEXED BY MESSAGE_DEDUPE_IDX
+JOIN CHUNK C ON C.ID = M.CHUNK_ID
+JOIN SESSION S ON S.ID = C.SESSION_ID
+WHERE M.CHANNEL_ID = ? AND M.ID = ? AND C.TYPE_ID IN (0, 1)
+ORDER BY COALESCE(JSON_EXTRACT(M.DATA, '$.type'), '') <> '' DESC,
+         S.FINISHED DESC,
+         JSON_EXTRACT(M.DATA, '$.subtype') IS NOT 'message_deleted' DESC,
+         M.CHUNK_ID DESC LIMIT 1`
+		err = tx.QueryRowxContext(ctx, stmt, channelID, id).Scan(&row.Data)
+		if errors.Is(err, sql.ErrNoRows) {
+			continue
+		}
+		if err != nil {
+			return nil, fmt.Errorf("load archived deleted message %s: %w", hit.Timestamp, err)
+		}
+		archived, err := row.Val()
+		if err != nil {
+			return nil, fmt.Errorf("decode archived deleted message %s: %w", hit.Timestamp, err)
+		}
+		archived.SubType, archived.DeletedTimestamp = hit.SubType, hit.DeletedTimestamp
+		archived.ThreadTimestamp = hit.ThreadTimestamp
+		archived.ReplyCount = max(archived.ReplyCount, hit.ReplyCount)
+		archived.LatestReply = max(archived.LatestReply, hit.LatestReply)
+		archived.Type = cmp.Or(archived.Type, hit.Type)
+		archived.Channel = cmp.Or(archived.Channel, hit.Channel)
+		archived.Text = cmp.Or(archived.Text, hit.Text)
+		archived.Permalink = cmp.Or(archived.Permalink, hit.Permalink)
+		archived.User = cmp.Or(archived.User, hit.User)
+		archived.Username = cmp.Or(archived.Username, hit.Username)
+		if len(archived.Blocks.BlockSet) == 0 {
+			archived.Blocks = hit.Blocks
+		}
+		if len(archived.Attachments) == 0 {
+			archived.Attachments = hit.Attachments
+		}
+		messages[i] = archived
+	}
+	return messages, nil
 }
 
 func (*DBP) insertMessages(ctx context.Context, tx repository.PrepareExtContext, dbchunkID int64, channelID string, mm []slack.Message) (int, error) {

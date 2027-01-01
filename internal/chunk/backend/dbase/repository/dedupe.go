@@ -318,6 +318,9 @@ func pruneTouchedChunks(ctx context.Context, tx *sqlx.Tx, entity dedupeEntity, i
 		// Probe every remaining key in the touched chunk, including keys
 		// outside this range. Pre-existing empty chunks are never touched.
 		fmt.Fprintf(&buf, ") AND NOT EXISTS (SELECT 1 FROM %[1]s INDEXED BY %[1]s_CHUNK_ID_IDX WHERE CHUNK_ID = CHUNK.ID)", entity.table)
+		if entity.etype == entMessages {
+			buf.WriteString(" AND " + prunableHistoryChunk("CHUNK"))
+		}
 
 		args := make([]any, 0, len(batch)+len(typeArgs))
 		for _, id := range batch {
@@ -349,8 +352,48 @@ func buildPrunableChunksSelect(entity dedupeEntity) string {
 		buf.WriteString(" AND ")
 		buf.WriteString(joinOnColumns("D", "T", entity.keyColumns))
 	}
+	if entity.etype == entMessages {
+		buf.WriteString("\nWHERE " + prunableHistoryChunk("C"))
+	}
 	buf.WriteString("\nGROUP BY C.ID\nHAVING COUNT(T.CHUNK_ID) > 0 AND COUNT(T.CHUNK_ID) = COUNT(D.CHUNK_ID)")
 	return buf.String()
+}
+
+// prunableHistoryChunk keeps completion markers and the last history chunk
+// for a channel that has no final page.
+func prunableHistoryChunk(alias string) string {
+	return fmt.Sprintf(`(%[1]s.TYPE_ID <> %[2]d OR (
+		NOT %[1]s.FINAL AND (%[1]s.CHANNEL_ID IS NULL OR EXISTS (
+			SELECT 1 FROM CHUNK H
+			WHERE H.CHANNEL_ID = %[1]s.CHANNEL_ID AND H.TYPE_ID = %[2]d
+			AND (H.FINAL OR H.ID > %[1]s.ID)
+		))
+	))`, alias, chunk.CMessages)
+}
+
+// completedHistoryChunk uses point lookups so cutoff protection keeps the
+// batched delete plan independent of the size of the chunk and session tables.
+func completedHistoryChunk(chunkID, channelID string) string {
+	return fmt.Sprintf(`(SELECT C.TYPE_ID = %[3]d AND C.CHANNEL_ID = %[2]s
+		AND (SELECT S.FINISHED FROM SESSION S WHERE S.ID = C.SESSION_ID)
+		AND (SELECT TRUE FROM CHUNK F
+			WHERE F.CHANNEL_ID = C.CHANNEL_ID AND F.SESSION_ID = C.SESSION_ID
+			AND F.TYPE_ID = %[3]d AND F.FINAL LIMIT 1)
+		FROM CHUNK C WHERE C.ID = %[1]s)`, chunkID, channelID, chunk.CMessages)
+}
+
+// historyCheckpoints finds the newest completed history row once per affected
+// channel. A completed candidate guarantees a non-NULL result. Search the
+// entire channel even when candidates come from a bounded batch.
+func historyCheckpoints() string {
+	return fmt.Sprintf(`SELECT (
+		SELECT M.ROWID FROM MESSAGE M INDEXED BY MESSAGE_DEDUPE_IDX
+		WHERE M.CHANNEL_ID = A.CHANNEL_ID AND %s
+		ORDER BY M.ID DESC, M.CHUNK_ID DESC LIMIT 1
+	) FROM (
+		SELECT DISTINCT D.CHANNEL_ID FROM candidates D WHERE %s
+	) A`, completedHistoryChunk("M.CHUNK_ID", "M.CHANNEL_ID"),
+		completedHistoryChunk("D.CHUNK_ID", "D.CHANNEL_ID"))
 }
 
 func (e dedupeEntity) groupColumns(alias string) string {
@@ -363,6 +406,14 @@ func (e dedupeEntity) groupColumns(alias string) string {
 
 func buildDeleteDuplicatesStmt(entity dedupeEntity, bounds dedupeRange) string {
 	source := entity.table + " T"
+	columns := "T.rowid AS RID"
+	duplicates := "SELECT RID FROM ranked WHERE POS > 1"
+	if entity.etype == entMessages {
+		columns += ", T.CHANNEL_ID, T.CHUNK_ID"
+		duplicates = `WITH candidates AS MATERIALIZED (
+			SELECT RID, CHANNEL_ID, CHUNK_ID FROM ranked WHERE POS > 1
+		) SELECT RID FROM candidates EXCEPT ` + historyCheckpoints()
+	}
 	where := "(SELECT TYPE_ID FROM CHUNK WHERE ID = T.CHUNK_ID) IN (" + strings.Join(placeholders(entity.chunkTypes), ",") + ")"
 	if predicate := bounds.predicate("T"); predicate != "" {
 		// Force the primary-key prefix search even when ANALYZE makes scanning
@@ -374,7 +425,7 @@ func buildDeleteDuplicatesStmt(entity dedupeEntity, bounds dedupeRange) string {
 	// row. SQLite cannot reorder a join or build a Bloom filter over CHUNK.
 	// COALESCE puts a missing session in the same tier as unfinished ones.
 	return fmt.Sprintf(`WITH ranked AS (
-		SELECT T.rowid AS RID, ROW_NUMBER() OVER (
+		SELECT %s, ROW_NUMBER() OVER (
 			PARTITION BY %s
 			ORDER BY COALESCE((
 				SELECT FINISHED = TRUE FROM SESSION
@@ -384,14 +435,14 @@ func buildDeleteDuplicatesStmt(entity dedupeEntity, bounds dedupeRange) string {
 		FROM %s
 		WHERE %s
 	)
-	DELETE FROM %s WHERE rowid IN (SELECT RID FROM ranked WHERE POS > 1)
-	RETURNING CHUNK_ID`, entity.groupColumns("T"), source, where, entity.table)
+	DELETE FROM %s WHERE rowid IN (%s)
+	RETURNING CHUNK_ID`, columns, entity.groupColumns("T"), source, where, entity.table, duplicates)
 }
 
 func withDuplicateRows(entity dedupeEntity, final string) string {
 	var buf strings.Builder
 	buf.WriteString("WITH eligible_chunks AS NOT MATERIALIZED (\n")
-	buf.WriteString("SELECT ID, SESSION_ID FROM CHUNK WHERE TYPE_ID IN (")
+	buf.WriteString("SELECT ID, SESSION_ID, CHANNEL_ID, TYPE_ID, FINAL FROM CHUNK WHERE TYPE_ID IN (")
 	buf.WriteString(strings.Join(placeholders(entity.chunkTypes), ","))
 	buf.WriteString(")\n), ")
 	buf.WriteString("latest AS (\nSELECT ")
@@ -405,7 +456,11 @@ func withDuplicateRows(entity dedupeEntity, final string) string {
 	buf.WriteString(" T\nJOIN eligible_chunks C ON C.ID = T.CHUNK_ID\n")
 	buf.WriteString("LEFT JOIN SESSION S ON S.ID = C.SESSION_ID\nGROUP BY ")
 	buf.WriteString(entity.groupColumns("T"))
-	buf.WriteString("\n),\nduplicates AS (\nSELECT T.")
+	if entity.etype == entMessages {
+		buf.WriteString("\n),\ncandidates AS MATERIALIZED (\nSELECT T.ROWID AS RID, T.")
+	} else {
+		buf.WriteString("\n),\nduplicates AS (\nSELECT T.")
+	}
 	buf.WriteString(strings.Join(entity.keyColumns, ", T."))
 	buf.WriteString(", T.CHUNK_ID\n")
 	buf.WriteString("FROM ")
@@ -415,7 +470,11 @@ func withDuplicateRows(entity dedupeEntity, final string) string {
 	if entity.mode == dedupeByData {
 		buf.WriteString(" AND L.DATA = T.DATA")
 	}
-	buf.WriteString("\nWHERE T.CHUNK_ID <> L.KEEP_CHUNK_ID\n)\n")
+	buf.WriteString("\nWHERE T.CHUNK_ID <> L.KEEP_CHUNK_ID\n")
+	if entity.etype == entMessages {
+		buf.WriteString("), duplicates AS (SELECT * FROM candidates WHERE RID NOT IN (" + historyCheckpoints() + ")")
+	}
+	buf.WriteString(")\n")
 	buf.WriteString(final)
 	return buf.String()
 }

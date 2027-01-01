@@ -21,7 +21,9 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"runtime/trace"
+	"sync"
 	"time"
 
 	"github.com/rusq/slack"
@@ -48,6 +50,9 @@ type Stream struct {
 	skipThread              func(ctx context.Context, channelID, threadTS string, replyCount int) bool
 	skipCanvasThread        func(ctx context.Context, channelID, threadTS string, replyCount int) bool
 	includeOlderCanvasRoots bool
+	searchHistoryChannels   map[string]struct{}
+	searchThreadRoots       map[structures.SlackLink][]SearchThreadHit
+	searchParentFiles       sync.Map
 }
 
 // ResultType helps to identify the type of the result, so that the callback
@@ -202,6 +207,39 @@ func OptSkipCanvasThreadFunc(fn func(ctx context.Context, channelID, threadTS st
 func OptIncludeOlderCanvasRoots() Option {
 	return func(cs *Stream) {
 		cs.includeOlderCanvasRoots = true
+	}
+}
+
+// OptSearchThreadResume suppresses ordinary history-derived thread requests
+// for the given channels and requires complete replies fetches for the given
+// direct thread roots. Canvas discussions are unaffected.
+func OptSearchThreadResume(channels map[string]struct{}, roots map[structures.SlackLink]struct{}) Option {
+	return func(cs *Stream) {
+		cs.searchHistoryChannels = maps.Clone(channels)
+		cs.searchThreadRoots = make(map[structures.SlackLink][]SearchThreadHit, len(roots))
+		for root := range roots {
+			cs.searchThreadRoots[root] = nil
+		}
+	}
+}
+
+// SearchThreadHit identifies the search match that led to a thread root.
+type SearchThreadHit struct {
+	Time        time.Time
+	Permalink   string
+	Text        string
+	UserID      string
+	Username    string
+	Blocks      slack.Blocks
+	Attachments []slack.Attachment
+}
+
+// OptSearchThreadResumeWithHits configures search resume and attaches
+// search matches to use when the replies API cannot resolve a thread.
+func OptSearchThreadResumeWithHits(channels map[string]struct{}, hits map[structures.SlackLink][]SearchThreadHit) Option {
+	return func(cs *Stream) {
+		cs.searchHistoryChannels = maps.Clone(channels)
+		cs.searchThreadRoots = maps.Clone(hits)
 	}
 }
 

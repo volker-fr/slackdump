@@ -14,6 +14,11 @@ empty as a result. In both modes, it keeps the copy with the highest chunk ID
 from a finished session. If none of the copies came from a finished session,
 it keeps the copy with the highest chunk ID overall.
 
+To preserve the channel list and cutoffs for `slackdump resume`, dedupe keeps
+final channel-history pages and at least one history page per channel. It
+also keeps the newest history message from a finished session that reached
+the channel's final page, even when there is a newer copy of that message.
+
 ## Usage
 
 ```bash

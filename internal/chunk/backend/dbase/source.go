@@ -419,6 +419,70 @@ func (s *Source) Latest(ctx context.Context) (map[structures.SlackLink]time.Time
 	return m, nil
 }
 
+// ResumeChannelHistory returns all ordinary history channels, including empty
+// and unfinished channels. A nonzero timestamp is backed by a finished
+// session in which the channel's history reached its final page.
+func (s *Source) ResumeChannelHistory(ctx context.Context) (map[string]time.Time, error) {
+	// Skip the message index when a channel has no completed history.
+	// Otherwise, walk the index from newest to oldest until a message qualifies.
+	const stmt = `
+WITH HISTORY AS (
+    SELECT DISTINCT CHANNEL_ID
+    FROM CHUNK
+    WHERE TYPE_ID = ?1 AND CHANNEL_ID IS NOT NULL
+)
+SELECT H.CHANNEL_ID,
+    CASE WHEN EXISTS (
+        SELECT 1
+        FROM CHUNK F
+        JOIN SESSION S ON S.ID = F.SESSION_ID
+        WHERE F.CHANNEL_ID = H.CHANNEL_ID
+          AND F.TYPE_ID = ?1
+          AND F.FINAL
+          AND S.FINISHED
+    ) THEN (
+        SELECT M.ID
+        FROM MESSAGE M INDEXED BY MESSAGE_DEDUPE_IDX
+        JOIN CHUNK C ON C.ID = M.CHUNK_ID
+        JOIN SESSION S ON S.ID = C.SESSION_ID
+        WHERE M.CHANNEL_ID = H.CHANNEL_ID
+          AND C.CHANNEL_ID = H.CHANNEL_ID
+          AND C.TYPE_ID = ?1
+          AND S.FINISHED
+          AND EXISTS (
+              SELECT 1
+              FROM CHUNK F
+              WHERE F.CHANNEL_ID = C.CHANNEL_ID
+                AND F.SESSION_ID = C.SESSION_ID
+                AND F.TYPE_ID = C.TYPE_ID
+                AND F.FINAL
+          )
+        ORDER BY M.ID DESC
+        LIMIT 1
+    ) END
+FROM HISTORY H`
+	rows, err := s.conn.QueryContext(ctx, stmt, chunk.CMessages)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	history := make(map[string]time.Time)
+	for rows.Next() {
+		var channelID string
+		var id sql.NullInt64
+		if err := rows.Scan(&channelID, &id); err != nil {
+			return nil, err
+		}
+		var latest time.Time
+		if id.Valid {
+			latest = fasttime.Int2Time(id.Int64)
+		}
+		history[channelID] = latest
+	}
+	return history, rows.Err()
+}
+
 func (src *Source) ToChunk(ctx context.Context, e chunk.Encoder, sessID int64) error {
 	if sessID < 1 {
 		return ErrInvalidSessionID

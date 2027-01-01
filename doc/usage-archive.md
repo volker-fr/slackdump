@@ -63,6 +63,51 @@ applies only to channels without a stored start (new channels found with
 `-refresh`, and channels named on the command line); see `slackdump help
 resume` for details and for `-skip-stale-channels`.
 
+### Search for thread activity
+
+`--search-thread` uses Slack's `is:thread` search to find activity in archived
+and explicitly included channels. A reply inside the window can lead to a
+parent older than the window.
+
+```bash
+slackdump resume --search-thread -lookback p28d /backups/myworkspace
+```
+
+Use `-files=true` to backfill files attached to discovered threads.
+Slackdump fetches each thread discovered by search once,
+from its parent up to the exclusive cutoff, and archives the messages
+returned by Slack's thread API.
+
+The search start is inclusive. If you omit `-time-from`, Slackdump uses the
+earliest resume start among the channels left after exclusions and stale-channel
+filtering. For an archived channel, the resume start is the timestamp of its
+latest message from a completed history fetch, minus `-lookback` (seven days by
+default). A channel specified on the command line replaces its archived start
+with the supplied date, if any. Undated channels share the search window. If
+the scope has channels but none has a date, supply `-time-from`. The end is
+exclusive and defaults to the time Slackdump started.
+
+Choose overlapping windows to account for delays in Slack indexing. If a run
+fails, replay the same explicit bounds.
+
+```bash
+slackdump resume --search-thread -time-from 2026-11-12T00:00:00 \
+  -time-to 2026-11-19T00:00:00 /backups/myworkspace
+
+slackdump resume --search-thread -files=true -time-from 2026-11-12T00:00:00 \
+  -time-to 2026-11-19T00:00:00 /backups/myworkspace
+```
+
+`--search-thread` takes precedence over `-threads` within the search scope. Channel
+history, canvas discussions, and explicit thread links keep their usual
+processing. Channel history uses `-time-from` as a fallback for channels
+without their own start. Channels added by `-refresh` outside the search
+scope use ordinary history-based thread discovery.
+
+Slack indexing, visibility, and retention can limit discovery. Search uses the
+original message timestamp, so deletions, unreturned hits, and edits to posts
+outside the window can go undetected.
+
 See the [Troubleshooting](troubleshooting.md#resume--incremental-backups) page
 if resume hangs or is unexpectedly slow.
 

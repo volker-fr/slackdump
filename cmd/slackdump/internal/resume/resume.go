@@ -21,11 +21,13 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/url"
 	"strings"
 	"text/tabwriter"
 	"time"
 
 	"github.com/jmoiron/sqlx"
+	"github.com/rusq/slack"
 	"github.com/sosodev/duration"
 
 	"github.com/rusq/slackdump/v4"
@@ -37,6 +39,7 @@ import (
 	"github.com/rusq/slackdump/v4/cmd/slackdump/internal/progress"
 	"github.com/rusq/slackdump/v4/internal/chunk/backend/dbase"
 	"github.com/rusq/slackdump/v4/internal/chunk/control"
+	"github.com/rusq/slackdump/v4/internal/client"
 	"github.com/rusq/slackdump/v4/internal/structures"
 	"github.com/rusq/slackdump/v4/source"
 	"github.com/rusq/slackdump/v4/stream"
@@ -63,6 +66,9 @@ type ResumeParams struct {
 	// IncludeThreads includes scanning of the threads in the archive
 	// and checking if there are any new messages in them.
 	IncludeThreads bool
+	// SearchThread discovers thread roots from hits in the requested window
+	// instead of polling ordinary stored threads.
+	SearchThread bool
 	// RecordOnlyNewUsers if set to false (default), records only updated or
 	// new users. If set to true, records all users from the workspace again,
 	// not just changed.
@@ -105,6 +111,7 @@ func init() {
 	CmdResume.Run = runResume
 	CmdResume.Flag.BoolVar(&resumeFlags.Refresh, "refresh", false, "refresh the list of channels")
 	CmdResume.Flag.BoolVar(&resumeFlags.IncludeThreads, "threads", false, "include threads (slow, and flaky business)")
+	CmdResume.Flag.BoolVar(&resumeFlags.SearchThread, "search-thread", false, "discover ordinary threads with Slack search instead of polling known threads")
 	CmdResume.Flag.BoolVar(&resumeFlags.RecordOnlyNewUsers, "only-new-users", true, "record only new or updated users")
 	CmdResume.Flag.Var(resumeFlags.Lookback, "lookback", "start each channel (and thread, with -threads) this `duration` before its newest archived message")
 	CmdResume.Flag.BoolVar(&resumeFlags.SkipCompleteThreads, "skip-complete-threads", false, "skip threads where DB already has all replies (faster, but won't detect edits/deletes)")
@@ -128,6 +135,10 @@ type archiveRunner interface {
 }
 
 func runResume(ctx context.Context, cmd *base.Command, args []string) error {
+	return runResumeWithClient(ctx, cmd, args, bootstrap.Slack)
+}
+
+func runResumeWithClient(ctx context.Context, cmd *base.Command, args []string, newClient func(context.Context, ...client.Option) (client.Slack, error)) error {
 	if len(args) < 1 {
 		base.SetExitStatus(base.SInvalidParameters)
 		return errors.New("expected at least one argument")
@@ -153,23 +164,35 @@ func runResume(ctx context.Context, cmd *base.Command, args []string) error {
 		return fmt.Errorf("source type %q does not support resume, use 'slackdump convert -f database' to convert it", src.Type())
 	}
 
-	threadCutoff := computeCutoff(resumeFlags.SkipStaleThreads)
+	lookback := time.Duration((*duration.Duration)(resumeFlags.Lookback).ToTimeDuration())
 	channelCutoff := computeCutoff(resumeFlags.SkipStaleChannels)
-	latestResult, err := latest(ctx, src, resumeFlags.IncludeThreads, resumeFlags.SkipCompleteThreads, time.Duration((*duration.Duration)(resumeFlags.Lookback).ToTimeDuration()), threadCutoff, channelCutoff, list)
-	if err != nil {
-		base.SetExitStatus(base.SApplicationError)
-		return fmt.Errorf("error loading latest timestamps: %w", err)
-	}
-	switch decideResume(latestResult) {
-	case resumeDecisionInvalidArchive:
-		base.SetExitStatus(base.SInvalidParameters)
-		return fmt.Errorf("the archive does not contain any data: %s", dir)
-	case resumeDecisionNoop:
-		cfg.Log.InfoContext(ctx, "all resume entities were skipped by stale filters", "database", dir, "skipped", latestResult.skippedStale)
-		return nil
+	var resumeList *structures.EntityList
+	var search *searchThreadResume
+	if resumeFlags.SearchThread {
+		search, err = prepareSearchThreadResume(ctx, src, dir, lookback, channelCutoff, list)
+		if err != nil || search == nil {
+			return err
+		}
+		resumeList = search.list
+	} else {
+		threadCutoff := computeCutoff(resumeFlags.SkipStaleThreads)
+		result, err := latest(ctx, src, resumeFlags.IncludeThreads, resumeFlags.SkipCompleteThreads, lookback, threadCutoff, channelCutoff, list)
+		if err != nil {
+			base.SetExitStatus(base.SApplicationError)
+			return fmt.Errorf("error loading latest timestamps: %w", err)
+		}
+		switch decideResume(result) {
+		case resumeDecisionInvalidArchive:
+			base.SetExitStatus(base.SInvalidParameters)
+			return fmt.Errorf("the archive does not contain any data: %s", dir)
+		case resumeDecisionNoop:
+			cfg.Log.InfoContext(ctx, "all resume entities were skipped by stale filters", "database", dir, "skipped", result.skippedStale)
+			return nil
+		}
+		resumeList = result.list
 	}
 
-	client, err := bootstrap.Slack(ctx)
+	client, err := newClient(ctx)
 	if err != nil {
 		base.SetExitStatus(base.SInitializationError)
 		return fmt.Errorf("error creating slackdump session: %w", err)
@@ -186,6 +209,15 @@ func runResume(ctx context.Context, cmd *base.Command, args []string) error {
 		return fmt.Errorf("error ensuring the same workspace: %w", err)
 	}
 
+	// Discovery must finish before DBController opens a new archive session.
+	var searchOpt stream.Option
+	if search != nil {
+		searchOpt, err = search.discover(ctx, client)
+		if err != nil {
+			base.SetExitStatus(base.SApplicationError)
+			return err
+		}
+	}
 	// closing off the sourcer, as we don't need it anymore.
 	if err := src.Close(); err != nil {
 		base.SetExitStatus(base.SApplicationError)
@@ -213,12 +245,16 @@ func runResume(ctx context.Context, cmd *base.Command, args []string) error {
 		stream.OptInclusive(false),
 		stream.OptIncludeOlderCanvasRoots(),
 	}
+	// --skip-complete-threads controls completeness checks for both ordinary
+	// message threads and canvas discussions.
 	if resumeFlags.SkipCompleteThreads {
-		streamOpts = append(
-			streamOpts,
+		streamOpts = append(streamOpts,
 			stream.OptSkipThreadFunc(dbase.NewThreadSkipper(wconn)),
 			stream.OptSkipCanvasThreadFunc(dbase.NewCanvasThreadSkipper(wconn)),
 		)
+	}
+	if searchOpt != nil {
+		streamOpts = append(streamOpts, searchOpt)
 	}
 	ctrl, err := archive.DBController(
 		ctx,
@@ -243,7 +279,7 @@ func runResume(ctx context.Context, cmd *base.Command, args []string) error {
 		}
 	}()
 
-	if err := runArchiveAndCleanup(ctx, ctrl, latestResult.list, wconn, dir, resumeFlags.Dedupe); err != nil {
+	if err := runArchiveAndCleanup(ctx, ctrl, resumeList, wconn, dir, resumeFlags.Dedupe); err != nil {
 		if errors.Is(err, errRunArchiveController) {
 			base.SetExitStatus(base.SApplicationError)
 		}
@@ -506,4 +542,335 @@ func (d *extDuration) String() string {
 
 func (d *extDuration) IsBoolFlag() bool {
 	return false
+}
+
+type searchThreadResume struct {
+	list     *structures.EntityList
+	channels map[string]struct{}
+	window   searchThreadWindow
+}
+
+// prepareSearchThreadResume returns a nil plan when there is nothing to resume.
+func prepareSearchThreadResume(ctx context.Context, src source.Sourcer, dir string, lookback time.Duration, cutoff *time.Time, explicit *structures.EntityList) (*searchThreadResume, error) {
+	historySource, ok := src.(interface {
+		ResumeChannelHistory(context.Context) (map[string]time.Time, error)
+	})
+	if !ok {
+		base.SetExitStatus(base.SApplicationError)
+		return nil, errors.New("archive does not support channel history resume")
+	}
+	history, err := historySource.ResumeChannelHistory(ctx)
+	if err != nil {
+		base.SetExitStatus(base.SApplicationError)
+		return nil, fmt.Errorf("error loading latest timestamps: %w", err)
+	}
+	result, channels, inferredStart := searchThreadChannels(history, lookback, cutoff, explicit)
+	switch decideSearchResume(result, resumeFlags.Refresh) {
+	case resumeDecisionInvalidArchive:
+		base.SetExitStatus(base.SInvalidParameters)
+		return nil, fmt.Errorf("archive %s has no ordinary channel history; specify a channel or a thread to resume", dir)
+	case resumeDecisionNoop:
+		cfg.Log.InfoContext(ctx, "no channels or explicit threads to resume", "database", dir, "skipped_stale", result.skippedStale)
+		return nil, nil
+	}
+
+	search := &searchThreadResume{list: result.list, channels: channels}
+	if len(channels) == 0 {
+		return search, nil
+	}
+	start := structures.NVLTime(time.Time(cfg.Oldest), inferredStart)
+	search.window, err = newSearchThreadWindow(start, time.Time(cfg.Latest))
+	if err != nil {
+		base.SetExitStatus(base.SInvalidParameters)
+		return nil, err
+	}
+	return search, nil
+}
+
+func (search *searchThreadResume) discover(ctx context.Context, cl client.Slack) (stream.Option, error) {
+	if len(search.channels) == 0 {
+		return nil, ctx.Err()
+	}
+	return search.window.addThreads(ctx, stream.New(cl, cfg.Limits), search.list, search.channels)
+}
+
+// Live Slack search trials, 2026-11-19.
+//
+// We searched the same 90 days in three workspaces, once as a full
+// window and again in seven-day slices, with six days in the last slice.
+// The combined slices returned the same messages as the full search.
+//
+// We counted each archived thread once if its parent or a reply was
+// posted during the window. The older parents were posted before the
+// window and discovered through replies posted within it.
+//
+// Reply counts cover archived replies still present in Slack.
+//
+//   Workspace A found all 172 threads, including 13 with older parents.
+//   Search matched all 680 of 680 archived replies.
+//
+//   Workspace B found all 114 threads, including 4 with older parents.
+//   Search matched all 653 archived replies.
+//
+//   Workspace C found all 501 threads, including 38 with older parents.
+//   Search matched all 2,410 archived replies.
+//
+// A separate direct fetch retrieved all 13 older parents in workspace A.
+
+type searchThreadWindow struct {
+	from, to time.Time
+}
+
+func newSearchThreadWindow(from, to time.Time) (searchThreadWindow, error) {
+	if from.IsZero() {
+		return searchThreadWindow{}, errors.New("cannot infer a search start from the selected channels; specify -time-from")
+	}
+	if !from.Before(to) {
+		return searchThreadWindow{}, errors.New("-search-thread start must be earlier than -time-to")
+	}
+	// Slack timestamps have microsecond precision. Rounding an exclusive
+	// bound upward preserves all Slack timestamps before the requested end.
+	end := to.UTC().Truncate(time.Microsecond)
+	if end.Before(to) {
+		end = end.Add(time.Microsecond)
+	}
+	return searchThreadWindow{from: from.UTC(), to: end}, nil
+}
+
+func searchThreadChannels(history map[string]time.Time, lookback time.Duration, cutoff *time.Time, explicit *structures.EntityList) (latestResult, map[string]struct{}, time.Time) {
+	if lookback > 0 {
+		lookback = -lookback
+	}
+	result := latestResult{hasSourceData: len(history) > 0}
+	items := make([]structures.EntityItem, 0, len(history))
+	for channelID, timestamp := range history {
+		var oldest time.Time
+		if !timestamp.IsZero() {
+			if cutoff != nil && timestamp.Before(*cutoff) {
+				result.skippedStale++
+				continue
+			}
+			oldest = timestamp.Add(lookback)
+		}
+		items = append(items, structures.EntityItem{
+			Id: channelID, Include: true, Oldest: oldest, Latest: time.Time(cfg.Latest),
+		})
+	}
+	result.list = structures.NewEntityListFromItems(items...)
+	result.list.Overlay(explicit)
+
+	channels := make(map[string]struct{})
+	var earliest time.Time
+	for _, item := range result.list.Index() {
+		if !item.Include || strings.Contains(item.Id, structures.LinkSep) {
+			continue
+		}
+		channels[item.Id] = struct{}{}
+		if !item.Oldest.IsZero() && (earliest.IsZero() || item.Oldest.Before(earliest)) {
+			earliest = item.Oldest
+		}
+	}
+	return result, channels, earliest
+}
+
+func decideSearchResume(result latestResult, refresh bool) resumeDecision {
+	if result.list.HasIncludes() {
+		return resumeDecisionContinue
+	}
+	if !result.hasSourceData && !result.list.HasExcludes() {
+		return resumeDecisionInvalidArchive
+	}
+	if refresh {
+		return resumeDecisionContinue
+	}
+	return resumeDecisionNoop
+}
+
+func (w searchThreadWindow) addThreads(ctx context.Context, s *stream.Stream, list *structures.EntityList, channels map[string]struct{}) (stream.Option, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	roots := make(map[structures.SlackLink][]stream.SearchThreadHit)
+	if len(channels) == 0 {
+		return stream.OptSearchThreadResumeWithHits(channels, roots), nil
+	}
+
+	// Remember explicit roots and exclusions, including timestamp spellings
+	// accepted by the direct-link parser that omit trailing fractional zeros.
+	explicit := make(map[string]struct{})
+	for id := range list.Index() {
+		channel, ts, ok := strings.Cut(id, structures.LinkSep)
+		if !ok {
+			continue
+		}
+		if _, fraction, ok := strings.Cut(ts, "."); ok && len(fraction) < 6 {
+			ts += strings.Repeat("0", 6-len(fraction))
+		}
+		explicit[channel+structures.LinkSep+ts] = struct{}{}
+	}
+
+	type discoveredThread struct {
+		parentTime time.Time
+		hits       []stream.SearchThreadHit
+	}
+	var items []structures.EntityItem
+	skippedMalformed := 0
+	const (
+		day              = 24 * time.Hour
+		searchMatchLimit = 10_000
+		searchPageLimit  = 100
+	)
+	errSearchLimit := errors.New("search result limit reached")
+	var search func(from, to time.Time) error
+	search = func(from, to time.Time) error {
+		firstDay, endDay := from.UTC().Truncate(day), to.UTC().Truncate(day)
+		if endDay.Before(to) {
+			endDay = endDay.AddDate(0, 0, 1)
+		}
+		query := fmt.Sprintf("is:thread after:%s before:%s",
+			firstDay.AddDate(0, 0, -2).Format(time.DateOnly),
+			endDay.AddDate(0, 0, 2).Format(time.DateOnly))
+		pages, rawMatches, total, reportedPages := 0, 0, 0, 0
+		cursors := map[string]struct{}{"*": {}}
+		pending := make(map[structures.SlackLink]discoveredThread)
+		malformed := 0
+		err := s.SearchMessagePages(ctx, query, func(cursor string, page *slack.SearchMessages) error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			pages++
+			rawMatches += len(page.Matches)
+			if pages == 1 {
+				total = max(page.Total, page.Paging.Total, page.Pagination.TotalCount)
+				reportedPages = max(page.Paging.Pages, page.Pagination.PageCount)
+			}
+			cfg.Log.DebugContext(ctx, "thread search page",
+				"from", from, "to", to, "cursor", cursor, "next_cursor", page.NextCursor,
+				"total", total, "matches", len(page.Matches), "raw_matches", rawMatches)
+			if page.NextCursor != "" {
+				if _, seen := cursors[page.NextCursor]; seen {
+					return errors.New("repeated search cursor")
+				}
+				cursors[page.NextCursor] = struct{}{}
+			}
+			if pages == 1 && (total >= searchMatchLimit || reportedPages >= searchPageLimit) {
+				return errSearchLimit
+			}
+			// The trials did not show clipping with understated first-page counts.
+			// Stop at page 100 in case Slack does clip results in that situation.
+			if pages == searchPageLimit {
+				return errSearchLimit
+			}
+			for _, hit := range page.Matches {
+				if _, ok := channels[hit.Channel.ID]; !ok {
+					continue
+				}
+				hitTS, err := structures.ParseCanonicalSlackTS(hit.Timestamp)
+				if err != nil {
+					malformed++
+					continue
+				}
+				if hitTS.Before(from) || !hitTS.Before(to) {
+					continue
+				}
+				root, parentTS, ok := parseSearchThreadRoot(hit, hitTS)
+				if !ok {
+					malformed++
+					continue
+				}
+				if _, exists := explicit[root.String()]; exists {
+					continue
+				}
+				discovered := pending[root]
+				discovered.parentTime = parentTS
+				discovered.hits = append(discovered.hits, stream.SearchThreadHit{
+					Time: hitTS, Permalink: hit.Permalink, Text: hit.Text,
+					UserID: hit.User, Username: hit.Username,
+					Blocks: hit.Blocks, Attachments: hit.Attachments,
+				})
+				pending[root] = discovered
+			}
+			if page.NextCursor == "" && rawMatches < total {
+				// The reason is unclear. Slack might still count a deleted message in its search cache.
+				cfg.Log.WarnContext(ctx, fmt.Sprintf(
+					"Slack search returned fewer matches than reported (%d out of %d results missing). Missing hits can belong to threads already identified.",
+					total-rawMatches, total), "from", from, "to", to, "total", total, "raw_matches", rawMatches)
+			}
+			return nil
+		})
+		if errors.Is(err, errSearchLimit) {
+			// Splitting the covered days at an interior midnight narrows both date queries.
+			days := (endDay.Unix() - firstDay.Unix()) / int64(day/time.Second)
+			mid := firstDay.AddDate(0, 0, int(days/2))
+			if !from.Before(mid) || !mid.Before(to) {
+				return fmt.Errorf("thread search [%s, %s): %w after %d pages and %d matches (%d matches and %d pages reported); no interior UTC midnight",
+					from.Format(time.RFC3339Nano), to.Format(time.RFC3339Nano), err, pages, rawMatches, total, reportedPages)
+			}
+			cfg.Log.InfoContext(ctx, "splitting thread search window", "from", from, "to", to, "split", mid,
+				"pages", pages, "reported_pages", reportedPages, "total", total, "raw_matches", rawMatches)
+			if err := search(from, mid); err != nil {
+				return err
+			}
+			return search(mid, to)
+		}
+		if err != nil {
+			return fmt.Errorf("thread search [%s, %s): %w", from.Format(time.RFC3339Nano), to.Format(time.RFC3339Nano), err)
+		}
+		newRoots := 0
+		for root, discovered := range pending {
+			if _, exists := roots[root]; !exists {
+				newRoots++
+				items = append(items, structures.EntityItem{
+					Id: root.String(), Include: true,
+					Oldest: discovered.parentTime.Add(-time.Microsecond), Latest: w.to,
+				})
+			}
+			roots[root] = append(roots[root], discovered.hits...)
+		}
+		skippedMalformed += malformed
+		cfg.Log.InfoContext(ctx, "thread search window complete", "from", from, "to", to,
+			"pages", pages, "total", total, "raw_matches", rawMatches, "new_roots", newRoots)
+		return nil
+	}
+	if err := search(w.from, w.to); err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	cfg.Log.InfoContext(ctx, "thread search discovery complete", "channels", len(channels),
+		"roots", len(roots), "skipped_malformed", skippedMalformed)
+
+	list.Overlay(structures.NewEntityListFromItems(items...))
+	return stream.OptSearchThreadResumeWithHits(channels, roots), nil
+}
+
+// parseSearchThreadRoot identifies the root from thread_ts. The permalink
+// path names the matched message itself, which may be a reply.
+func parseSearchThreadRoot(hit slack.SearchMessage, hitTS time.Time) (structures.SlackLink, time.Time, bool) {
+	link, err := url.Parse(hit.Permalink)
+	if err != nil || link.Scheme != "https" || link.Host == "" {
+		return structures.SlackLink{}, time.Time{}, false
+	}
+	path := strings.Split(strings.TrimPrefix(link.Path, "/"), "/")
+	if len(path) != 3 || path[0] != "archives" || path[1] != hit.Channel.ID ||
+		path[2] != "p"+strings.Replace(hit.Timestamp, ".", "", 1) {
+		return structures.SlackLink{}, time.Time{}, false
+	}
+	query, err := url.ParseQuery(link.RawQuery)
+	if err != nil || len(query["thread_ts"]) != 1 {
+		return structures.SlackLink{}, time.Time{}, false
+	}
+	if cid := query["cid"]; len(cid) > 0 && (len(cid) != 1 || cid[0] != hit.Channel.ID) {
+		return structures.SlackLink{}, time.Time{}, false
+	}
+	root := structures.SlackLink{Channel: hit.Channel.ID, ThreadTS: query.Get("thread_ts")}
+	parentTS, err := structures.ParseCanonicalSlackTS(root.ThreadTS)
+	if err != nil || parentTS.UnixMicro() <= 0 || parentTS.After(hitTS) {
+		return structures.SlackLink{}, time.Time{}, false
+	}
+	if _, err := structures.ParseLink(root.String()); err != nil {
+		return structures.SlackLink{}, time.Time{}, false
+	}
+	return root, parentTS, true
 }

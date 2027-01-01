@@ -484,6 +484,20 @@ func TestDedupeRepository_Deduplicate(t *testing.T) {
 	})
 
 	for _, mode := range []MessageDedupeMode{MessageDedupeExact, MessageDedupeKey} {
+		t.Run("completed history across batches/"+string(mode), func(t *testing.T) {
+			const n = 1000
+			db := completedHistoryFixture(t, n)
+			repo := dedupeRepository{messageMode: mode, batchRows: 500}
+			preview, err := repo.Preview(t.Context(), db)
+			require.NoError(t, err)
+			require.Equal(t, DedupeStats{Messages: n - 1}, preview)
+			got, err := repo.Deduplicate(t.Context(), db)
+			require.NoError(t, err)
+			require.Equal(t, preview, got)
+			var history []int64
+			require.NoError(t, db.Select(&history, "SELECT ID FROM MESSAGE WHERE CHUNK_ID = 1"))
+			require.Equal(t, []int64{n}, history)
+		})
 		t.Run("prefers finished sessions/"+string(mode), func(t *testing.T) {
 			db := testConn(t)
 			ctx := t.Context()

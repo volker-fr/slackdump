@@ -10,11 +10,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// skewedDedupeFixture has 90% of messages in one channel, alternating history
-// and thread pages, a fully duplicated page, a partial overlap, an edit, and
-// the same timestamp in another channel. Membership pages have 75% overlap.
-// It deliberately has no ANALYZE statistics.
-func skewedDedupeFixture(tb testing.TB, n int) *sqlx.DB {
+func dedupeFixtureDB(tb testing.TB) *sqlx.DB {
 	tb.Helper()
 	db, err := sqlx.Open(Driver, ":memory:")
 	require.NoError(tb, err)
@@ -23,6 +19,33 @@ func skewedDedupeFixture(tb testing.TB, n int) *sqlx.DB {
 	_, err = db.Exec(`PRAGMA foreign_keys=ON`)
 	require.NoError(tb, err)
 	require.NoError(tb, Migrate(context.Background(), db.DB, false))
+	return db
+}
+
+// Each completed history row has a newer thread copy, followed by n newer
+// replies. Re-scanning those replies for every candidate costs O(n²).
+func completedHistoryFixture(tb testing.TB, n int) *sqlx.DB {
+	tb.Helper()
+	db := dedupeFixtureDB(tb)
+	_, err := db.Exec(`INSERT INTO SESSION (ID, MODE, FINISHED) VALUES (1, 'archive', TRUE);
+		INSERT INTO CHUNK (ID, UNIX_TS, SESSION_ID, TYPE_ID, CHANNEL_ID, FINAL)
+		VALUES (1, 0, 1, 0, 'C-hot', TRUE), (2, 0, 1, 1, 'C-hot', TRUE);
+		WITH RECURSIVE ids(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM ids WHERE i < ?)
+		INSERT INTO MESSAGE (ID, CHUNK_ID, CHANNEL_ID, TS, IDX, DATA)
+		SELECT i, 1, 'C-hot', i, i, '{}' FROM ids
+		UNION ALL SELECT i, 2, 'C-hot', i, i, '{}' FROM ids
+		UNION ALL SELECT i+?, 2, 'C-hot', i+?, i+?, '{}' FROM ids`, n, n, n, n)
+	require.NoError(tb, err)
+	return db
+}
+
+// skewedDedupeFixture has 90% of messages in one channel, alternating history
+// and thread pages, a fully duplicated page, a partial overlap, an edit, and
+// the same timestamp in another channel. Membership pages have 75% overlap.
+// It deliberately has no ANALYZE statistics.
+func skewedDedupeFixture(tb testing.TB, n int) *sqlx.DB {
+	tb.Helper()
+	db := dedupeFixtureDB(tb)
 	tx, err := db.Beginx()
 	require.NoError(tb, err)
 	defer tx.Rollback()
@@ -144,6 +167,9 @@ func Test_buildDeleteDuplicatesStmt(t *testing.T) {
 				require.Contains(t, steps, "SEARCH "+entity.table+" USING INTEGER PRIMARY KEY (rowid=?)")
 				require.Contains(t, steps, "SEARCH CHUNK USING INTEGER PRIMARY KEY (rowid=?)")
 				require.Contains(t, steps, "SEARCH SESSION USING INTEGER PRIMARY KEY (rowid=?)")
+				if fixture.entity == entMessages {
+					require.Contains(t, indexSearch, "SEARCH M USING INDEX MESSAGE_DEDUPE_IDX (CHANNEL_ID=?)")
+				}
 				require.NotContains(t, steps, "SCAN T")
 				require.NotContains(t, steps, "SCAN CHUNK")
 				require.NotContains(t, steps, "SCAN SESSION")
@@ -263,6 +289,26 @@ func BenchmarkDedupeRepository_Deduplicate(b *testing.B) {
 				b.StopTimer()
 				require.NoError(b, err)
 				require.NoError(b, db.Close())
+			}
+		})
+	}
+}
+
+func BenchmarkDedupeRepository_CompletedHistory(b *testing.B) {
+	for _, n := range []int{1000, 2000, 4000} {
+		b.Run(fmt.Sprint(n), func(b *testing.B) {
+			db := completedHistoryFixture(b, n)
+			repo := dedupeRepository{messageMode: MessageDedupeExact}
+			for b.Loop() {
+				preview, err := repo.Preview(b.Context(), db)
+				require.NoError(b, err)
+				require.EqualValues(b, n-1, preview.Messages)
+				tx, err := db.Beginx()
+				require.NoError(b, err)
+				var got DedupeStats
+				require.NoError(b, repo.deduplicateRange(b.Context(), tx, repo.entities()[entMessages], dedupeRange{}, &got))
+				require.Equal(b, preview, got)
+				require.NoError(b, tx.Rollback())
 			}
 		})
 	}

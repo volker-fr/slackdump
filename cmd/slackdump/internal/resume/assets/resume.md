@@ -78,6 +78,55 @@ resume list, `-refresh` continues with the discovered channels minus the
 excluded ones; without `-refresh`, Slackdump stops with a "nothing to do"
 error.
 
+### Discovering thread activity with Slack search.
+
+`--search-thread` uses Slack's `is:thread` search in archived and explicitly
+included channels, taking precedence over `-threads` within that scope.
+Use `-files=true` to backfill files attached to discovered threads.
+
+Slackdump fetches each discovered thread once, from its parent
+through the exclusive end, and writes the parent and replies from Slack's
+thread API to the archive.
+
+The UTC start is inclusive. Set it with `-time-from` or let Slackdump use the
+earliest channel resume start in the search scope.
+For an archived channel, the resume start is the timestamp of its latest
+message from a completed history fetch, minus `-lookback` (seven days by
+default). Specifying a channel on the command line replaces its archived resume
+start with the date you supply, if any. Channels without a date share the search
+window. If the scope has channels but none has a date, supply `-time-from`.
+The UTC `-time-to` is exclusive and defaults to the time Slackdump started.
+
+Slackdump searches the full window and splits at UTC midnight boundaries when
+the first page reports at least 10,000 matches or 100 pages. Reaching page 100
+also triggers a split. If a capped window has no interior UTC midnight,
+discovery fails. Slackdump filters hits by the original message timestamp,
+so edits to posts outside the window can be missed. A reply in the window
+can lead to a parent older than the window.
+
+Channel history and canvas discussions still resume. Channel exclusions and
+`-skip-stale-channels` limit discovery. An explicit channel can override the
+stale filter. For channel history, `-time-from` serves as a fallback for
+channels without their own start. Threads specified by link retain their usual
+bounds and `-skip-complete-threads` policy. Search-discovered roots bypass
+`-skip-complete-threads` and `-skip-stale-threads`. Channels added by
+`-refresh` outside the initial search scope use ordinary history-based thread
+discovery. This includes channels that `-refresh` adds back after the stale
+channel filter skipped them.
+
+Choose overlapping windows to account for indexing delays. Replay a failed
+run with the same explicit bounds. Discovery runs before the archive session
+starts. A failed search-discovered thread fetch leaves the session unfinished,
+and Slackdump starts discovery again on replay.
+
+```bash
+slackdump resume --search-thread -time-from 2026-11-12T00:00:00 \
+  -time-to 2026-11-19T00:00:00 /backups/myworkspace
+```
+
+Slack indexing, visibility, and retention can limit discovery. Missing search
+hits and deletions can go undetected.
+
 ### Deduplicating resume overlap.
 
 Resume uses a lookback window to avoid missing edits, replies, and other
